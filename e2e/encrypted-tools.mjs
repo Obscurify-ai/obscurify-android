@@ -136,6 +136,7 @@ const withSecret = (await grep('Bearer sk-unl1_')).filter(ofChat);
 const withCookie = (await grep('"cookie"')).filter(ofChat);
 ok(own.some((l) => l.includes('/web/tee/attestation')) && own.some((l) => l.includes('/web/tee/receipts/')) && own.some((l) => l.includes('/web/chat/completions')), `the chat's attestations, requests and receipts went (${own.length})`);
 ok(withSecret.length === own.length, `all of them with a session secret (${withSecret.length} of ${own.length})`);
+ok((await grep('"cookie"')).some((l) => !ofChat(l)), 'the proxy sees the cookie where the app sends it (account requests)');
 ok(withCookie.length === 0, 'none with the cookie: ' + withCookie.join(' | '));
 ok(!(await grep('/tools/')).length, 'no tool request reached the server');
 for (const s of SECRETS) ok((await grep(s)).length === 0, 'never left the phone: ' + s.slice(0, 12) + '…');

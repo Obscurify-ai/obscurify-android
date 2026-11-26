@@ -505,7 +505,7 @@ pub struct Sealed {
 
 /// Server-run tools in an encrypted chat: web search and the tool marketplace (find_tools,
 /// inspect_tool, call_tool, and the same from code) run through Obscurify's server, which would see
-/// their arguments in plain text. Off until Tony decides how that is put to the person. Only tools
+/// their arguments in plain text. Off until it is settled how that is put to the person. Only tools
 /// that run on the phone are offered: Code (run_code, in the app's sandbox).
 pub const ENCRYPTED_SERVER_TOOLS: bool = false;
 
