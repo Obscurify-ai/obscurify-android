@@ -41,6 +41,8 @@ const MAX_COMPACT_TRIES: u32 = 3;
 const MAX_FED_BACK: u32 = 2;
 /// Times one reply asks the model to redo a tool call it wrote out unreadably.
 const MAX_REPAIRS: u32 = 3;
+/// An encrypted step's tool call that couldn't be read (tee-verify's parser names it so).
+const INVALID_TOOL_CALL: &str = obscurify_tee_verify::tooltext::INVALID_TOOL_CALL;
 const SUMMARY_PROMPT: &str = "Summarize this conversation so the work can continue from your summary alone: everything above will be replaced by it. Reply with text only and do not call any tools. Keep all of the following: the user's goals, and their latest request quoted verbatim; the decisions made and why; what was tried and the results, including failures; exact values, IDs, URLs and file names; what paid tools returned; what Python state exists (variables, imports, functions); and what is left to do. If there is an earlier summary above, carry over everything in it that still matters.";
 
 /// The server's Code Mode settings for this account.
@@ -124,15 +126,20 @@ pub fn media_filename(url: &str) -> String {
 }
 
 pub fn capable(app: &App, model: &str) -> bool {
-    // Tools and code need to read the text: never in an encrypted chat.
-    let encrypted = crate::api::has_session() && app.settings.peek().encrypted;
-    !encrypted && app.code.peek().enabled && app.models.peek().iter().find(|m| m.id == model).is_none_or(|m| m.tools)
+    app.code.peek().enabled && app.models.peek().iter().find(|m| m.id == model).is_none_or(|m| m.tools)
 }
+
+/// An encrypted chat: every step sealed for the enclave, tool calls inside the encrypted text.
+pub fn encrypted(app: &App) -> bool { crate::api::has_session() && app.settings.peek().encrypted }
+
+/// Server-run tools (web search, the marketplace) are off: an encrypted chat, where the server
+/// would see their arguments (`api::ENCRYPTED_SERVER_TOOLS`).
+fn server_tools_off(app: &App) -> bool { encrypted(app) && !crate::api::ENCRYPTED_SERVER_TOOLS }
 
 /// The Tools switch is on: the model calls web search and the marketplace directly.
 pub fn tools_on(app: &App) -> bool {
     let cfg = app.code.peek();
-    app.settings.peek().tools && (!cfg.separate || !cfg.direct_tools.is_empty())
+    app.settings.peek().tools && (!cfg.separate || !cfg.direct_tools.is_empty()) && !server_tools_off(app)
 }
 
 /// Code can't run while Tor is on: the code runs in a WebView with the phone's own connection
@@ -334,6 +341,8 @@ struct Turn {
     per_call: f64,
     spent: f64,
     result_chars: usize,
+    /// No server-run tools, from code either (an encrypted chat).
+    server_off: bool,
     app: App,
 }
 
@@ -477,6 +486,7 @@ async fn tool_post(app: App, path: &str, body: &Value, timeout: u64) -> Result<V
 async fn tool(name: &str, args: &Value, t: &mut Turn) -> Result<Value, String> {
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     match name {
+        _ if t.server_off && name != "budget" => Err("Tools are not available right now.".into()),
         "budget" => Ok(json!({
             "spent_usd": t.spent,
             "suggested_max_usd": if t.paid { t.per_call } else { 0.0 },
@@ -839,6 +849,8 @@ impl Setup {
         } else {
             (cfg.system_prompt.clone(), vec![cfg.run_code_tool.clone()])
         };
+        // An encrypted chat is offered only what runs on the phone.
+        let tools: Vec<Value> = tools.into_iter().filter(|t| !server_tools_off(app) || t["function"]["name"] == "run_code").collect();
         let names = tools.iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
         Setup { code: code || !cfg.separate, system, tools, names }
     }
@@ -872,6 +884,14 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
     let setup = Setup::new(&app, &cfg);
     // With Tools off, code can't reach them either.
     let use_tools = tools_on(&app);
+    // Encrypted: each step sealed, tool calls written in the encrypted text with this chat's tag
+    // (made and saved with the chat now, before the first request).
+    let encrypted = encrypted(&app);
+    let tool_text = encrypted.then(|| chat::tool_text(app));
+    let chat_id = app.conv.peek().id.clone();
+    if encrypted && !app.conv.peek().temp {
+        chat::save_chat(app);
+    }
     app.stop.set(false);
     let mut first = from.unwrap_or_else(|| Msg { role: "assistant".into(), model: model.clone(), ..Default::default() });
     first.runs.iter_mut().filter(|r| !r.done).for_each(|r| { r.done = true; r.status = "Cut off".into() });
@@ -890,6 +910,7 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
             per_call: cfg.per_call,
             spent: if msg.spent > 0.0 { msg.spent } else { msg.runs.iter().map(|r| r.cost).sum() },
             result_chars: cfg.result_chars,
+            server_off: server_tools_off(&app),
             app,
         };
         let mut history = vec![json!({"role": "system", "content": setup.system})];
@@ -916,8 +937,11 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
         let done_steps = msg.steps.max(trace.iter().filter(|m| m["tool_calls"].is_array()).count()).min(MAX_STEPS - 1);
         // The tokens the last step used: what the next one starts from.
         let mut used: Option<u64> = None;
-        let mut compact_tries = 0u32;
-        let mut overflowed = false;
+        // Never in an encrypted chat: the summary would have to be read by the server.
+        let mut compact_tries = if encrypted { MAX_COMPACT_TRIES } else { 0 };
+        let mut overflowed = encrypted;
+        // Encrypted: each step's receipt is checked as soon as the step ends.
+        let mut checks: Vec<chat::Checked> = vec![];
 
         let mut fed_back = 0u32;
         let mut repairs = 0u32;
@@ -950,9 +974,14 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 msg.reasoning.clear();
                 msg.content.clear();
                 let following = follow.take();
-                let mut remembered = |id: &Option<String>| chat::remember(app, id, &model, true);
-                let out = chat::stream_noting(&body, &mut msg, &stop, &mut show, following, &mut remembered).await.map(|mut s| {
-                    if s.tool_calls.is_empty() && let Some(c) = text_tool_call(&msg.content, step) {
+                let mut remembered = |id: &Option<String>, sealed: Option<&api::Sealed>| chat::remember_sealed(app, id, &model, true, sealed.cloned());
+                let enc = tool_text.as_ref().map(|tools| chat::Enc { tools, chat: &chat_id });
+                let out = chat::stream_noting(&body, &mut msg, &stop, &mut show, following, &mut remembered, enc).await.map(|mut s| {
+                    if let Some(c) = s.checked.take() {
+                        msg.tee.push(crate::tee::Step { receipt: c.0.clone(), encrypted: true, ..Default::default() });
+                        checks.push(c);
+                    }
+                    if tool_text.is_none() && s.tool_calls.is_empty() && let Some(c) = text_tool_call(&msg.content, step) {
                         let words = dsml_start(&msg.content).unwrap_or(0);
                         msg.content.truncate(words);
                         s.tool_calls.push(c);
@@ -1020,10 +1049,19 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 crate::flag(app.waiting, false);
                 wait_since = None;
                 delay = 1000;
-                let s = out.unwrap();
+                let mut s = out.unwrap();
                 used = s.tokens;
+                for (receipt, route, raw, sealed) in checks.drain(..) {
+                    crate::tee::check(app, chat_id.clone(), model.clone(), receipt, route, raw, sealed);
+                }
+                // Encrypted: a call the parser couldn't read comes back as invalid_tool_call, whose
+                // error goes to the model as the result so it writes it again (MAX_REPAIRS times;
+                // after that, or on the last step, the reply is taken as the answer).
+                if tool_text.is_some() && !s.tool_calls.is_empty() && s.tool_calls.iter().all(|c| c["function"]["name"] == INVALID_TOOL_CALL) {
+                    if repairs >= MAX_REPAIRS || step + 1 >= MAX_STEPS { s.tool_calls.clear() } else { repairs += 1 }
+                }
                 // A tool call it wrote out but nobody can read: back to the model to make it properly.
-                if s.tool_calls.is_empty() && written_call(&msg.content) && repairs < MAX_REPAIRS && step + 1 < MAX_STEPS && !stop() {
+                if tool_text.is_none() && s.tool_calls.is_empty() && written_call(&msg.content) && repairs < MAX_REPAIRS && step + 1 < MAX_STEPS && !stop() {
                     repairs += 1;
                     trace.push(json!({"role": "assistant", "content": msg.content}));
                     trace.push(json!({"role": "user", "content": if setup.code {
@@ -1064,7 +1102,10 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 let name = call["function"]["name"].as_str().unwrap_or("");
                 let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
                 let args: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-                let result = if !setup.names.iter().any(|n| n == name) {
+                let result = if tool_text.is_some() && name == INVALID_TOOL_CALL {
+                    let error = args["error"].as_str().unwrap_or("That tool call could not be read, so nothing ran. Write it again.");
+                    match args["raw"].as_str() { Some(raw) => format!("{error}\n\nWhat was written:\n{raw}"), None => error.to_string() }
+                } else if !setup.names.iter().any(|n| n == name) {
                     format!("There is no tool named \"{name}\". The tools are: {}.", setup.names.join(", "))
                 } else if name != "run_code" {
                     // Its chips go on this step's tools run, which has to be the last run.

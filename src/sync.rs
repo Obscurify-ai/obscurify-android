@@ -398,9 +398,11 @@ fn conv_from_web(v: &Value) -> Option<(Conv, i64)> {
     }
     let mut extra = Map::new();
     let mut compaction = None;
+    let mut tool_tag = String::new();
     for (k, val) in o {
         match k.as_str() {
             "id" | "title" | "messages" => {}
+            "toolTag" if val.is_string() => tool_tag = val.as_str().unwrap_or_default().to_string(),
             "compaction" => match serde_json::from_value(val.clone()) {
                 Ok(c) => compaction = c,
                 Err(_) => { extra.insert(format!("{STASH}compaction"), val.clone()); }
@@ -415,6 +417,7 @@ fn conv_from_web(v: &Value) -> Option<(Conv, i64)> {
         title: o.get("title").and_then(Value::as_str).unwrap_or("New conversation").to_string(),
         messages: o.get("messages").and_then(Value::as_array).map(|m| m.iter().map(msg_from_web).collect()).unwrap_or_default(),
         compaction,
+        tool_tag,
         extra,
     };
     Some((conv, updated))
@@ -431,6 +434,9 @@ fn conv_to_web(c: &Conv, updated: i64) -> Value {
     o.insert("id".into(), json!(c.id));
     o.insert("title".into(), json!(c.title));
     o.insert("messages".into(), Value::Array(c.messages.iter().map(msg_to_web).collect()));
+    if !c.tool_tag.is_empty() {
+        o.insert("toolTag".into(), json!(c.tool_tag));
+    }
     if let Some(cp) = &c.compaction {
         o.insert("compaction".into(), serde_json::to_value(cp).unwrap_or(Value::Null));
     }

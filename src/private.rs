@@ -5,7 +5,8 @@
 //! `unlinkable-inference` (`manager`): the phone keeps only a seed derived from the account number and
 //! the manager's state, and a new or wiped phone gets the wallet back at the next sign-in.
 //!
-//! Encrypted mode, the account page and buying vouchers still use the signed-in session.
+//! Encrypted mode goes on the chat's session too: its attestation, sealed request and receipts.
+//! The account page and buying vouchers still use the signed-in session.
 //!
 //! The manager keeps the wallet stocked ahead of time: it asks the account at random times, when
 //! the app opens, and when a payment or plan change shows up here (`money_added`), so a chat
@@ -172,12 +173,16 @@ const ALL_USED_UP: &str = "Your balance and this month's free usage are used up,
 /// they are on and none could be had, so the request is not sent at all: never through the
 /// account instead. The manager funds the session from the account at once when the wallet
 /// can't.
-pub async fn secret() -> Result<Option<String>, String> {
+pub async fn secret() -> Result<Option<String>, String> { secret_for(None).await }
+
+/// `secret`, for chat `chat` (default: the chat whose requests are being made, `set_chat`): an
+/// encrypted reply's receipt is fetched on its own chat's session whichever chat is open by then.
+pub async fn secret_for(chat: Option<&str>) -> Result<Option<String>, String> {
     if !on() || !api::has_session() {
         return Ok(None);
     }
     loop {
-        if let Some(s) = open().await? {
+        if let Some(s) = open(chat).await? {
             return Ok(Some(s));
         }
         // No money and no free-model pass, here or in the account.
@@ -253,8 +258,8 @@ pub async fn money_added() {
     }
 }
 
-async fn open() -> Result<Option<String>, String> {
-    let chat = CHAT.lock().unwrap().clone();
+async fn open(chat: Option<&str>) -> Result<Option<String>, String> {
+    let chat = chat.map(str::to_string).unwrap_or_else(|| CHAT.lock().unwrap().clone());
     open_for(&chat).await
 }
 

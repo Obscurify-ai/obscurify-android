@@ -30,6 +30,9 @@ await ctl('__set');
 await page.locator('.login input').fill(process.env.ACCOUNT);
 await page.getByRole('button', { name: 'Sign In' }).click();
 await page.waitForSelector('.tools-switch', { state: 'attached', timeout: 30000 });
+// A number account is offered an account code once (account-code.mjs tests it): not now.
+await page.getByRole('button', { name: 'Not now' }).click({ timeout: 8000 }).catch(() => {});
+await sleep(500);
 const idle = () => page.waitForFunction(() => !document.querySelector('.send.stop'), null, { timeout: 280000 });
 const type = async (text) => {
   await sleep(400);

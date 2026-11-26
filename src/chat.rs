@@ -109,8 +109,6 @@ pub struct Pending {
 const PENDING: &str = "pending.json";
 
 /// Remembers the answer now being written (not for temporary chats, which aren't kept).
-pub(crate) fn remember(app: App, reply: &Option<String>, model: &str, code: bool) { remember_sealed(app, reply, model, code, None) }
-
 pub(crate) fn remember_sealed(app: App, reply: &Option<String>, model: &str, code: bool, sealed: Option<api::Sealed>) {
     let c = app.conv.peek();
     match reply {
@@ -120,6 +118,24 @@ pub(crate) fn remember_sealed(app: App, reply: &Option<String>, model: &str, cod
 }
 
 pub(crate) fn forget_pending() { store::remove(PENDING) }
+
+/// The key and checking material kept for held reply `id`, if it's an encrypted one.
+pub(crate) fn pending_sealed(id: &str) -> Option<api::Sealed> {
+    let p: Pending = store::load(PENDING);
+    (p.reply == id).then_some(p.sealed).flatten()
+}
+
+/// The open chat's tool-call tag (Encrypted Code Mode), made and saved with the chat on first use.
+pub(crate) fn tool_text(mut app: App) -> obscurify_tee_verify::tooltext::ToolText {
+    use obscurify_tee_verify::tooltext::ToolText;
+    let tag = app.conv.peek().tool_tag.clone();
+    if let Ok(t) = ToolText::with_tag(&tag) {
+        return t;
+    }
+    let t = ToolText::new();
+    app.conv.write().tool_tag = t.tag().to_string();
+    t
+}
 
 /// Stops the answer: here, and on the server, where it would otherwise carry on.
 pub(crate) fn stop_answer(mut app: App) {
@@ -186,6 +202,11 @@ pub struct Conv {
     pub messages: Vec<Msg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
+    /// Encrypted Code Mode: the tag this chat's tool calls are written with inside the encrypted
+    /// text (tee-verify `tooltext`), the same as on the web. One per chat, kept with it, so a
+    /// reopened chat (or a step picked up again) reads with the same one.
+    #[serde(default, rename = "toolTag", skip_serializing_if = "String::is_empty")]
+    pub tool_tag: String,
     /// Fields from the website this app doesn't use (folder, pin, chat settings...), kept for
     /// sync (sync.rs).
     #[serde(flatten)]
@@ -893,7 +914,8 @@ fn start_new_chat(mut app: App) {
 
 /// Temp on: a fresh chat that is never saved. Temp off: a fresh, ordinary chat.
 /// Encrypted on: end-to-end encrypted chat with TEE models, each answer checked on the phone; the
-/// picker lists only those models, the model switches to one if it has to, and tools are off.
+/// picker lists only those models, the model switches to one if it has to, and server-run tools
+/// are off (Code stays: it runs on the phone, its calls inside the encrypted text).
 fn toggle_encrypted(mut app: App) {
     if !api::has_session() {
         return app.say("Sign in for encrypted chat");
@@ -909,7 +931,7 @@ fn toggle_encrypted(mut app: App) {
     }
     app.settings.write().encrypted = on;
     app.save_settings();
-    app.say(if on { "Encrypted on: end to end, no tools" } else { "Encrypted off" });
+    app.say(if on { "Encrypted on: end to end" } else { "Encrypted off" });
 }
 
 /// An encrypted request's `reasoning_effort`, as the server adds it to a plain one: the enclave gets
@@ -1117,22 +1139,38 @@ pub(crate) struct Step {
     pub cost: f64,
     /// The model refused (finish_reason content_filter or refusal).
     pub refused: bool,
+    /// An encrypted step that ended whole: what checking its receipt needs.
+    pub checked: Option<Checked>,
+}
+
+/// A Code Mode step in an encrypted chat: sealed with the chat's tool-call tag, from chat `chat`.
+pub(crate) struct Enc<'a> {
+    pub tools: &'a obscurify_tee_verify::tooltext::ToolText,
+    pub chat: &'a str,
 }
 
 /// Streams one completion into `msg` (content and reasoning), calling `show` as it grows. Returns
 /// the tool calls it made (OpenAI shape) and its reasoning_details. `follow` reads a background
 /// reply the server is holding instead of asking.
 pub(crate) async fn stream(body: &Value, msg: &mut Msg, stop: &impl Fn() -> bool, show: &mut impl FnMut(&Msg), follow: Option<String>) -> Result<Step, String> {
-    stream_noting(body, msg, stop, show, follow, &mut |_: &Option<String>| {}).await
+    stream_noting(body, msg, stop, show, follow, &mut |_: &Option<String>, _: Option<&api::Sealed>| {}, None).await
 }
 
-/// `stream`, telling `note` the background reply's id as soon as it's known.
-pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() -> bool, show: &mut impl FnMut(&Msg), follow: Option<String>, note: &mut impl FnMut(&Option<String>)) -> Result<Step, String> {
-    let mut resp = match follow {
-        Some(id) => api::follow(&id).await?,
-        None => api::chat(body).await?,
+/// `stream`, telling `note` the background reply's id (and an encrypted one's key) as soon as it's
+/// known. `enc`: sealed for the enclave, the tool calls read out of the decrypted text (ToolText).
+pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() -> bool, show: &mut impl FnMut(&Msg), follow: Option<String>, note: &mut impl FnMut(&Option<String>, Option<&api::Sealed>), enc: Option<Enc<'_>>) -> Result<Step, String> {
+    let mut resp = match (follow, &enc) {
+        // A held reply is read with the key kept for it, if it was encrypted.
+        (Some(id), _) => match pending_sealed(&id) {
+            Some(sealed) => api::follow_encrypted(&id, &sealed).await?,
+            None => api::follow(&id).await?,
+        },
+        (None, Some(e)) => api::chat_encrypted(body, Some(e.tools), e.chat).await?,
+        (None, None) => api::chat(body).await?,
     };
-    note(&resp.id);
+    note(&resp.id, resp.sealed.as_ref());
+    // The text shown is what the parser passes on: never a tagged call.
+    let mut parser = enc.as_ref().map(|e| e.tools.parser());
     let mut buf: Vec<u8> = vec![];
     let mut calls: Vec<Value> = vec![];
     let mut details: Vec<Value> = vec![];
@@ -1167,7 +1205,10 @@ pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() 
                 return Err(v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or("The model returned an error").to_string());
             }
             let d = &v["choices"][0]["delta"];
-            if let Some(s) = d["content"].as_str() { merge(&mut msg.content, s); got_any = true }
+            if let Some(s) = d["content"].as_str() {
+                match parser.as_mut() { Some(p) => msg.content.push_str(&p.push(s)), None => merge(&mut msg.content, s) }
+                got_any = true
+            }
             if let Some(s) = reasoning(d) { merge(&mut msg.reasoning, s); got_any = true }
             if d["reasoning_details"].is_array() { merge_details(&mut details, &d["reasoning_details"]) }
             for tc in d["tool_calls"].as_array().into_iter().flatten() {
@@ -1195,19 +1236,32 @@ pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() 
     for (i, c) in calls.iter_mut().enumerate() {
         if c["id"].as_str().unwrap_or("").is_empty() { c["id"] = json!(format!("call_{}_{i}", store::now())) }
     }
+    if let Some(p) = parser {
+        let end = p.finish();
+        msg.content.push_str(&end.text);
+        let stamp = store::now();
+        calls = end.calls.into_iter().enumerate().map(|(i, c)| json!({
+            "id": format!("call_{stamp}_{i}"), "type": "function",
+            "function": {"name": c.name, "arguments": c.arguments.to_string()},
+        })).collect();
+    }
     if !finished {
         calls.clear();
     }
     if at_length && calls.is_empty() && resp.rest { balance_ended(msg) }
     msg.suggest = if refused { suggest } else { None };
-    Ok(Step { tool_calls: calls, details, cut: !finished, tokens, cost, refused })
+    let checked = match (finished, resp.sealed.take(), resp.receipt.take()) {
+        (true, Some(sealed), Some(receipt)) => Some((receipt, resp.route.take(), std::mem::take(&mut resp.raw), sealed)),
+        _ => None,
+    };
+    Ok(Step { tool_calls: calls, details, cut: !finished, tokens, cost, refused, checked })
 }
 
 /// Reasoning text in a delta: `reasoning`, or `reasoning_content` as TEE gateways send it.
 pub(crate) fn reasoning(d: &Value) -> Option<&str> { d["reasoning"].as_str().or(d["reasoning_content"].as_str()) }
 
 /// A finished encrypted reply to check: its receipt, route, bytes, and what checking needs.
-type Checked = (String, Option<String>, Vec<u8>, api::Sealed);
+pub(crate) type Checked = (String, Option<String>, Vec<u8>, api::Sealed);
 
 /// Asks for the next answer and streams it into `live`, then appends it to the chat.
 fn run(app: App) { run_with(app, None) }
@@ -1297,7 +1351,7 @@ fn run_with(mut app: App, follow: Option<String>) {
                 let asked = match (&following, &follow_sealed) {
                     (Some(id), Some(sealed)) => api::follow_encrypted(id, sealed).await,
                     (Some(id), None) => api::follow(id).await,
-                    (None, _) if encrypted => api::chat_encrypted(&body).await,
+                    (None, _) if encrypted => api::chat_encrypted(&body, None, &chat_id).await,
                     (None, _) => api::chat(&body).await,
                 };
                 match asked {
@@ -1388,7 +1442,8 @@ fn run_with(mut app: App, follow: Option<String>) {
         if let Some((receipt, route, raw, sealed)) = checked {
             crate::tee::check(app, chat_id, model, receipt, route, raw, sealed);
         }
-        app.after_reply(cost, encrypted);
+        // On a private session an encrypted reply is paid by the chat's session too.
+        app.after_reply(cost, false);
     });
 }
 
@@ -1720,9 +1775,11 @@ pub fn ChatView() -> Element {
     let is_temp = use_memo(move || app.conv.read().temp);
     let streaming = is_streaming();
     let model = app.settings.read().model.clone();
-    // Tools and code need to read the text: none in an encrypted chat.
+    // Code works in an encrypted chat (it runs on the phone); server-run tools don't
+    // (api::ENCRYPTED_SERVER_TOOLS): the Tools switch shows off and says why.
     let encrypted = app.settings.read().encrypted && api::has_session();
-    let capable = !encrypted && app.code.read().enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
+    let capable = app.code.read().enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
+    let tools_able = capable && !(encrypted && !api::ENCRYPTED_SERVER_TOOLS);
     // `settings` and `code` are read above and below, so the view follows the switches.
     let separate = app.code.read().separate;
     let tools_on = crate::code::tools_on(&app);
@@ -1832,10 +1889,10 @@ pub fn ChatView() -> Element {
                             }
                             // Tools and Code on or off; the menu stays open to show the change.
                             if app.code.read().enabled {
-                                button { class: if !capable { "item tools-switch na" } else if tools_on { "item tools-switch on" } else { "item tools-switch" },
-                                    role: "switch", aria_checked: "{capable && tools_on}", aria_disabled: "{!capable}",
+                                button { class: if !tools_able { "item tools-switch na" } else if tools_on { "item tools-switch on" } else { "item tools-switch" },
+                                    role: "switch", aria_checked: "{tools_able && tools_on}", aria_disabled: "{!tools_able}",
                                     onclick: move |_| {
-                                        if !capable { app.say(if encrypted { "Encrypted chats can't use tools" } else { "This model can't use tools" }); return }
+                                        if !tools_able { app.say(if encrypted && capable { "Encrypted chats can't use tools" } else { "This model can't use tools" }); return }
                                         let v = !app.settings.peek().tools; app.settings.write().tools = v; app.save_settings()
                                     },
                                     svg { view_box: "0 0 24 24", width: "20", height: "20",
@@ -1848,7 +1905,7 @@ pub fn ChatView() -> Element {
                                     button { class: if !capable || tor_on { "item code-switch na" } else if code_on { "item code-switch on" } else { "item code-switch" },
                                         role: "switch", aria_checked: "{capable && code_on}", aria_disabled: "{!capable || tor_on}",
                                         onclick: move |_| {
-                                            if !capable { app.say(if encrypted { "Encrypted chats can't run code" } else { "This model can't run code" }); return }
+                                            if !capable { app.say("This model can't run code"); return }
                                             if tor_on { app.say(crate::code::TOR_NO_CODE); return }
                                             let v = !app.settings.peek().code; app.settings.write().code = v; app.save_settings()
                                         },

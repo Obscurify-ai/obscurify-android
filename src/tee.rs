@@ -6,7 +6,10 @@
 //! it with `obscurify_tee_verify` against the same attestation: the bytes it got are the ones
 //! signed, the enclave received exactly the conversation it encrypted, by a key bound to a genuine
 //! Intel TDX machine running an approved gateway build, which checked the model host. Nothing here
-//! trusts Obscurify's server.
+//! trusts Obscurify's server. A Code Mode answer has one check per step: its tool calls travel
+//! inside the encrypted text (tee-verify `tooltext`, code.rs), and the code runs on the phone.
+//! On a private session the attestation, the request and the receipt all go on the chat's own
+//! session (`api::tee_get`), never with the account's cookie.
 
 use crate::{App, api, bg, chat, store};
 use dioxus::prelude::*;
@@ -86,7 +89,8 @@ async fn run(model: &str, receipt: &str, route: Option<String>, raw: Vec<u8>, se
     // A stream's receipt is ready a few seconds after it ends.
     let mut receipt_json = None;
     for _ in 0..12 {
-        match api::web_get(&format!("/web/tee/receipts/{receipt}?model={q}"), &headers, 30).await {
+        // On the private session of the chat it was sent from, as its request went.
+        match api::tee_get(&format!("/web/tee/receipts/{receipt}?model={q}"), &headers, 30, &sealed.chat).await {
             Ok((200, text)) => { receipt_json = Some(text); break }
             Ok((404 | 502 | 503, _)) | Err(_) => crate::sleep(2500).await,
             Ok((status, text)) => return fail(&format!("The receipt couldn't be fetched (error {status}). {}", short(&text))),

@@ -498,6 +498,44 @@ pub struct Sealed {
     pub attestation: String,
     pub nonce: String,
     pub plain: String,
+    /// The chat it was sent from: its receipt is fetched on that chat's private session.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat: String,
+}
+
+/// Server-run tools in an encrypted chat: web search and the tool marketplace (find_tools,
+/// inspect_tool, call_tool, and the same from code) run through Obscurify's server, which would see
+/// their arguments in plain text. Off until Tony decides how that is put to the person. Only tools
+/// that run on the phone are offered: Code (run_code, in the app's sandbox).
+pub const ENCRYPTED_SERVER_TOOLS: bool = false;
+
+/// The output limit an encrypted request from a private session states for itself (the server can't
+/// write one into a body it can't read), unless the server named a lower one for the session (400).
+const TEE_MAX_TOKENS: i64 = 8192;
+static TEE_LIMITS: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+
+/// The session limit a refusal of an encrypted request's output limit names ("... at most N ...").
+fn refused_limit(e: &str) -> Option<i64> {
+    let m = status_of(e).1;
+    let at = m.find("output limit")?;
+    let rest = &m[at..];
+    let n = &rest[rest.find("at most ")? + 8..];
+    n.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// A GET for an encrypted reply's attestation or receipt: on chat `chat`'s private session (its
+/// secret, no cookie) when private sessions are on, as its sealed request goes; else signed in.
+pub async fn tee_get(path: &str, headers: &[(&str, String)], timeout: u64, chat: &str) -> Result<(u16, String), String> {
+    let secret = crate::private::secret_for((!chat.is_empty()).then_some(chat)).await?;
+    let Some(secret) = secret else { return web_get(path, headers, timeout).await };
+    let mut req = client().get(url(path)).timeout(Duration::from_secs(timeout)).bearer_auth(&secret);
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let r = req.go().await.map_err(|_| offline())?;
+    let status = r.status().as_u16();
+    let text = r.text().await.map_err(|_| offline())?;
+    Ok((status, text))
 }
 
 fn verifier_options() -> obscurify_tee_verify::Options {
@@ -505,8 +543,9 @@ fn verifier_options() -> obscurify_tee_verify::Options {
 }
 
 /// Starts an end-to-end encrypted chat completion: the TEE gateway's attestation is fetched with a
-/// fresh nonce and checked on the phone, then every message is encrypted to the key it vouches for
-/// and sent whole (never as a held thread). Nothing is sent when that fails ("Not encrypted: ...").
+/// fresh nonce and checked on the phone, then every message is encrypted to the key it vouches for,
+/// with a key pair of its own, and sent whole (never as a held thread). Nothing is sent when that
+/// fails ("Not encrypted: ..."). The stream decrypts each event as it reads it.
 async fn verify_att(att: &str, nonce: &str) -> Result<obscurify_tee_verify::AttestationReport, String> {
     let att = att.to_string();
     let nonce = nonce.to_string();
@@ -516,17 +555,39 @@ async fn verify_att(att: &str, nonce: &str) -> Result<obscurify_tee_verify::Atte
         .map_err(|_| "Not encrypted: attestation check failed.".to_string())
 }
 
-/// The stream decrypts each event as it reads it.
-pub async fn chat_encrypted(body: &Value) -> Result<ReplyStream, String> {
+/// `tools`: a Code Mode step's (the chat's tag): the request's tools, tool calls and results are
+/// written into the encrypted text (tee-verify `tooltext`), since API tool fields would travel in
+/// plain text; the caller reads the calls back out of the answer. `chat`: the chat it's from. On a
+/// private session the attestation and the request go on that chat's session, and the request
+/// states its output limit.
+pub async fn chat_encrypted(body: &Value, tools: Option<&obscurify_tee_verify::tooltext::ToolText>, chat: &str) -> Result<ReplyStream, String> {
     consent()?;
+    let model = body["model"].as_str().unwrap_or_default().to_string();
+    let states_limit = has_session() && crate::private::on();
+    let mut tries = 0;
+    loop {
+        match seal_and_send(body, tools, chat, states_limit).await {
+            Err(e) if states_limit && tries == 0 && let Some(n) = refused_limit(&e) => {
+                let mut limits = TEE_LIMITS.lock().unwrap();
+                limits.retain(|(m, _)| *m != model);
+                limits.push((model.clone(), n));
+                tries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn seal_and_send(body: &Value, tools: Option<&obscurify_tee_verify::tooltext::ToolText>, chat: &str, states_limit: bool) -> Result<ReplyStream, String> {
     let model = body["model"].as_str().unwrap_or_default().to_string();
     let nonce = obscurify_tee_verify::new_nonce();
     let route = [("X-Obscurify-TEE-Route", E2EE_ROUTE.to_string())];
     let path = format!("/web/tee/attestation?model={}&nonce={nonce}", crate::tee::urlencoding(&model));
-    let attestation = match web_get(&path, &route, 100).await {
+    let attestation = match tee_get(&path, &route, 100, chat).await {
         Ok((200, text)) => text,
         Ok((status, _)) => return Err(format!("Not encrypted: the enclave's attestation couldn't be fetched (error {status}), so nothing was sent.")),
-        Err(_) => return Err(OFFLINE.into()),
+        // No connection; or a private session couldn't be had, which says why.
+        Err(e) => return Err(if e == offline() { OFFLINE.into() } else { e }),
     };
     let attested = verify_att(&attestation, &nonce).await?;
     let Some(key) = attested.e2ee_public_key.clone().filter(|_| attested.verified) else {
@@ -534,6 +595,12 @@ pub async fn chat_encrypted(body: &Value) -> Result<ReplyStream, String> {
     };
     let mut out = body.clone();
     play_guard(&mut out);
+    // The last step of a Code Mode reply asks for words (tool_choice none): no tools listed.
+    if let Some(tt) = tools {
+        let listed = if out["tool_choice"] == "none" { json!([]) } else { out["tools"].clone() };
+        let text = tt.to_text_messages(&json!({"messages": out["messages"], "tools": listed})).map_err(|e| format!("Not encrypted: {}, so nothing was sent.", e.0.trim_end_matches('.')))?;
+        out["messages"] = json!(text);
+    }
     if let Some(o) = out.as_object_mut() {
         for k in ["web_search", "thread", "tee_verify", "tools", "tool_choice"] { o.remove(k); }
     }
@@ -541,6 +608,12 @@ pub async fn chat_encrypted(body: &Value) -> Result<ReplyStream, String> {
     out["stream_options"] = json!({"include_usage": true});
     if has_session() {
         out["background"] = json!(true);
+    }
+    if states_limit {
+        let limit = TEE_LIMITS.lock().unwrap().iter().find(|(m, _)| *m == model).map(|(_, n)| *n);
+        let asked = out["max_tokens"].as_i64().or(out["max_completion_tokens"].as_i64()).filter(|n| *n > 0).unwrap_or(TEE_MAX_TOKENS);
+        if let Some(o) = out.as_object_mut() { o.remove("max_completion_tokens"); }
+        out["max_tokens"] = json!(limit.map_or(asked, |l| asked.min(l)));
     }
     let session = obscurify_tee_verify::e2ee::Session::new();
     let sealed = session.encrypt_request(&key, &out.to_string()).map_err(|e| format!("Not encrypted: {e}, so nothing was sent."))?;
@@ -551,7 +624,7 @@ pub async fn chat_encrypted(body: &Value) -> Result<ReplyStream, String> {
     ];
     let r = post_raw_chat(sealed.body, &headers).await?;
     let mut stream = ReplyStream::new(r);
-    stream.sealed = Some(Sealed { secret: session.secret_hex(), attestation, nonce, plain: sealed.plain });
+    stream.sealed = Some(Sealed { secret: session.secret_hex(), attestation, nonce, plain: sealed.plain, chat: chat.to_string() });
     stream.session = Some(session);
     Ok(stream)
 }
@@ -565,8 +638,12 @@ pub async fn follow_encrypted(id: &str, sealed: &Sealed) -> Result<ReplyStream, 
     Ok(stream)
 }
 
-/// A signed-in POST of `body` exactly as given (an encrypted request) to `/web/chat/completions`.
+/// A signed-in POST of `body` exactly as given (an encrypted request) to `/web/chat/completions`:
+/// on the chat's private session when they're on (as `post_private`), else with the cookie.
 async fn post_raw_chat(body: String, headers: &[(&str, String)]) -> Result<reqwest::Response, String> {
+    if let Some(r) = post_private(&body, headers).await {
+        return r;
+    }
     let mut tries = 0;
     loop {
         let token = csrf().await?;
@@ -841,7 +918,7 @@ async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
         let text = r.text().await.unwrap_or_default();
         return Err(chat_error(status, &text));
     }
-    if let Some(r) = post_private(body).await {
+    if let Some(r) = post_private(&body.to_string(), &[]).await {
         return r;
     }
     let mut tries = 0;
@@ -877,9 +954,10 @@ async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
 /// held) to a prompt that fills its context.
 const TOP_UPS: u32 = 6;
 
-/// A chat request on this chat's private session (private.rs): its secret, no cookie, no CSRF.
-/// Tops the session up when it runs out. `None`: private sessions are off; use the cookie.
-async fn post_private(body: &Value) -> Option<Result<reqwest::Response, String>> {
+/// A chat request (JSON `body`, plus `headers`) on this chat's private session (private.rs): its
+/// secret, no cookie, no CSRF. Tops the session up when it runs out (an encrypted request is sent
+/// again as it was: nothing reached the enclave). `None`: private sessions are off; use the cookie.
+async fn post_private(body: &str, headers: &[(&str, String)]) -> Option<Result<reqwest::Response, String>> {
     let mut passes = 0;
     let mut none: Vec<String> = Vec::new();
     let mut attempt = 0;
@@ -889,7 +967,11 @@ async fn post_private(body: &Value) -> Option<Result<reqwest::Response, String>>
             Ok(s) => s?,
             Err(e) => return Some(Err(e)),
         };
-        let r = match spend_rest(client().post(url("/web/chat/completions")).bearer_auth(&secret), rest).json(body).go().await {
+        let mut req = spend_rest(client().post(url("/web/chat/completions")).bearer_auth(&secret), rest).header("Content-Type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let r = match req.body(body.to_string()).go().await {
             Ok(r) => r,
             Err(_) => return Some(Err(error_text(0, &Value::Null, ""))),
         };
