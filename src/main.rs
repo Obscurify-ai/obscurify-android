@@ -1469,17 +1469,19 @@ fn Account() -> Element {
                                 "dev" => Some("For agents and coding tools"),
                                 _ => None,
                             };
-                            let what = match id.as_str() {
-                                // A plan with terms of its own (weekly limits, a bonus, usage only): the server words it.
-                                _ if x["own_words"].as_bool() == Some(true) || x["all_models"].as_bool() == Some(true) => x["description"].as_str().unwrap_or("").to_string(),
-                                "casual" => format!("Frontier models, {} of usage included", usd(credit)),
-                                "pro" | "dev" | "max" => format!("API access, frontier and uncensored models, {} of usage included", usd(credit)),
-                                _ => "Pay only for what you use".to_string(),
-                            };
                             // A plan worded by the server in parts: one point to a line, the terms under them, as on the web.
-                            let points: Vec<String> = if x["own_words"].as_bool() == Some(true) {
+                            let server_points: Vec<String> = if x["own_words"].as_bool() == Some(true) {
                                 x["points"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect()
                             } else { vec![] };
+                            let points: Vec<String> = if !server_points.is_empty() {
+                                server_points
+                            } else {
+                                match id.as_str() {
+                                    "casual" => vec!["Frontier models".into(), format!("{} of usage included", usd(credit))],
+                                    "pro" | "dev" | "max" => vec!["API access".into(), "Frontier and uncensored models".into(), format!("{} of usage included", usd(credit))],
+                                    _ => vec!["Pay only for what you use".into()],
+                                }
+                            };
                             let terms = x["terms"].as_str().unwrap_or("").to_string();
                             rsx! {
                                 if let Some(heading) = group {
@@ -1488,11 +1490,8 @@ fn Account() -> Element {
                                 div { class: "row",
                                     div { class: "grow",
                                         div { class: if on { "ok" } else { "" }, "{name} · {usd(fee)}/mo" }
-                                        if points.is_empty() { div { class: "muted", "{what}" } }
-                                        else {
-                                            for p in points.iter() { div { class: "muted point", "{p}" } }
-                                            if !terms.is_empty() { div { class: "muted terms", "{terms}" } }
-                                        }
+                                        for p in points.iter() { div { class: "muted point", "{p}" } }
+                                        if !terms.is_empty() { div { class: "muted terms", "{terms}" } }
                                     }
                                     if on { span { class: "ok", "Current" } }
                                     else { button { onclick: { let i = id.clone(); move |_| ask(i.clone()) }, if up { "Upgrade" } else { "Switch" } } }
