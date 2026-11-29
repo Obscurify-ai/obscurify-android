@@ -159,8 +159,10 @@ pub async fn call(mut app: App, chat: &str, path: &str, body: &Value, timeout: u
             }
             // A paid call's 503 may have charged: not repeated.
             Err(e) if api::transient(&e) && !(name == "market_call" && api::status_of(&e).0 == 503) && !*app.stop.peek() => {
-                let status = api::status_of(&e).0;
-                if !code::wait_again(app, &mut delay, &mut waits, status == 0).await {
+                // No answer from the VM is waited out for good only while Obscurify can't be
+                // reached either (the phone is offline); a VM that's down is given up on.
+                let offline = api::status_of(&e).0 == 0 && !api::reachable().await;
+                if !code::wait_again(app, &mut delay, &mut waits, offline).await {
                     return Err(format!("The tool request kept failing ({}). Try again later, or carry on without it.", api::msg(e)));
                 }
             }
