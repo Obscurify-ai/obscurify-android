@@ -11,6 +11,9 @@ export const ok = (cond, what) => { if (!cond) throw new Error('FAILED: ' + what
 export const shot = name => execFileSync('sh', ['-c', `adb exec-out screencap -p > /tmp/obs-e2e-${name}.png`]);
 // ANDROID_SERIAL picks the device when several are attached (adb reads it too).
 export const device = (await _android.devices()).find(d => !process.env.ANDROID_SERIAL || d.serial() === process.env.ANDROID_SERIAL);
+// SLOW=N stretches launch's waits and the page's default timeout N times, for an emulator without
+// hardware acceleration.
+const SLOW = Math.max(1, +(process.env.SLOW || 1));
 
 /** Restarts the app (wiping its data with `clear`) and returns its page. */
 export async function launch(clear, keep) {
@@ -20,14 +23,15 @@ export async function launch(clear, keep) {
   if (clear) { adb('shell', 'input', 'keyevent', 'KEYCODE_HOME'); try { adb('shell', 'pm', 'grant', PKG, 'android.permission.POST_NOTIFICATIONS'); } catch {} }
   adb('shell', 'am', 'start', '-n', `${PKG}/dev.dioxus.main.MainActivity`);
   let pid = 0, webview;
-  for (let i = 0; i < 60 && !webview; i++) {
+  for (let i = 0; i < 60 * SLOW && !webview; i++) {
     await sleep(500);
     try { pid = +adb('shell', 'pidof', PKG); } catch {}
     webview = device.webViews().find(w => w.pkg() === PKG && w.pid() === pid);
   }
   if (!webview) throw new Error("the app's WebView never appeared");
   const page = await webview.page();
-  await page.waitForSelector('#main > *', { timeout: 45000 });
+  if (SLOW > 1) page.setDefaultTimeout(30000 * SLOW);
+  await page.waitForSelector('#main > *', { timeout: 45000 * SLOW });
   return { browser: { close: async () => {} }, page };
 }
 

@@ -20,6 +20,8 @@
 # (needs Go). The Play app is built without Tor.
 # Test builds only: OBSCURIFY_API=https://... points the app at another server; DEVTOOLS=1 lets the
 # e2e scripts drive the WebView; APP_ID/APP_LABEL install it beside the real app. Never ship any.
+# OBSCURIFY_SEALED_TOOLS_URL and OBSCURIFY_SEALED_TOOLS_COMPOSE pin Obscurify's sealed tool VM (src/sealed.rs):
+# without both, Code Mode's tools go to the server as before.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ -z "${JAVA_HOME:-}" ] && command -v mise >/dev/null; then JAVA_HOME=$(mise where java@temurin-21 2>/dev/null || true); fi

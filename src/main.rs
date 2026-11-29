@@ -9,6 +9,7 @@ mod chat;
 mod code;
 mod compact;
 mod private;
+mod sealed;
 mod files;
 #[cfg(target_os = "ios")]
 mod ios;

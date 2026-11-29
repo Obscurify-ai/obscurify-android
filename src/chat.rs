@@ -1776,10 +1776,11 @@ pub fn ChatView() -> Element {
     let streaming = is_streaming();
     let model = app.settings.read().model.clone();
     // Code works in an encrypted chat (it runs on the phone); server-run tools don't
-    // (api::ENCRYPTED_SERVER_TOOLS): the Tools switch shows off and says why.
+    // (api::ENCRYPTED_SERVER_TOOLS), unless they run in the sealed VM (code::sealed_on): else the
+    // Tools switch shows off and says why.
     let encrypted = app.settings.read().encrypted && api::has_session();
     let capable = app.code.read().enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
-    let tools_able = capable && !(encrypted && !api::ENCRYPTED_SERVER_TOOLS);
+    let tools_able = capable && !(encrypted && crate::code::server_tools_off(&app));
     // `settings` and `code` are read above and below, so the view follows the switches.
     let separate = app.code.read().separate;
     let tools_on = crate::code::tools_on(&app);

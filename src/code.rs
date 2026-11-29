@@ -67,6 +67,8 @@ pub struct Config {
     pub prompt_code_tools: String,
     pub prompt_code: String,
     pub prompt_tools: String,
+    /// The server names the sealed tool VM this build pins (`sealed.rs`): tools run there.
+    pub sealed: bool,
 }
 
 pub async fn load(mut app: App) {
@@ -103,6 +105,7 @@ pub async fn load(mut app: App) {
         prompt_code_tools: v["prompts"]["code_tools"].as_str().unwrap_or("").to_string(),
         prompt_code: v["prompts"]["code"].as_str().unwrap_or("").to_string(),
         prompt_tools: v["prompts"]["tools"].as_str().unwrap_or("").to_string(),
+        sealed: crate::sealed::matches(&v["sealed_tools"]),
     });
 }
 
@@ -132,9 +135,17 @@ pub fn capable(app: &App, model: &str) -> bool {
 /// An encrypted chat: every step sealed for the enclave, tool calls inside the encrypted text.
 pub fn encrypted(app: &App) -> bool { crate::api::has_session() && app.settings.peek().encrypted }
 
+/// Tools run in the sealed tool VM this build pins (`sealed.rs`), not on the server: signed in, and
+/// the server names exactly that VM. Not through Tor: checking the VM's attestation fetches
+/// Intel's collateral outside the app's Tor client.
+pub fn sealed_on(app: &App) -> bool {
+    app.code.peek().sealed && crate::api::has_session() && !crate::tor::wanted() && !crate::tor::always()
+}
+
 /// Server-run tools (web search, the marketplace) are off: an encrypted chat, where the server
-/// would see their arguments (`api::ENCRYPTED_SERVER_TOOLS`).
-fn server_tools_off(app: &App) -> bool { encrypted(app) && !crate::api::ENCRYPTED_SERVER_TOOLS }
+/// would see their arguments (`api::ENCRYPTED_SERVER_TOOLS`), unless they run in the sealed VM,
+/// which the server can't read.
+pub fn server_tools_off(app: &App) -> bool { encrypted(app) && !crate::api::ENCRYPTED_SERVER_TOOLS && !sealed_on(app) }
 
 /// The Tools switch is on: the model calls web search and the marketplace directly.
 pub fn tools_on(app: &App) -> bool {
@@ -343,6 +354,11 @@ struct Turn {
     result_chars: usize,
     /// No server-run tools, from code either (an encrypted chat).
     server_off: bool,
+    /// Tools run in the sealed VM (`sealed_on`), on this chat's ticket.
+    sealed: bool,
+    /// An encrypted chat: a tool call never goes to the server.
+    encrypted: bool,
+    chat: String,
     app: App,
 }
 
@@ -442,10 +458,19 @@ pub async fn wait_a_bit(app: App, delay: &mut u32) {
     *delay = (*delay * 2).min(15_000);
 }
 
-/// A tool call to the server: the signed-in route, or the guest one. A lost connection doesn't fail
+/// A tool call to the server: the signed-in route, or the guest one; or to the sealed tool VM when
+/// that's on (`sealed.rs`), which never falls back to the server. A lost connection doesn't fail
 /// it: it waits and asks again until the answer comes. A paid call carries a request id, so the
 /// server runs it once however many times it's asked, and it's safe to ask again.
-async fn tool_post(app: App, path: &str, body: &Value, timeout: u64) -> Result<Value, String> {
+async fn tool_post(t: &Turn, path: &str, body: &Value, timeout: u64) -> Result<Value, String> {
+    if t.sealed {
+        return crate::sealed::call(t.app, &t.chat, path, body, timeout).await;
+    }
+    // An encrypted chat never hands a tool's arguments to the server.
+    if t.encrypted && !api::ENCRYPTED_SERVER_TOOLS {
+        return Err("Tools are not available right now.".into());
+    }
+    let app = t.app;
     let mut delay = 1000;
     let mut waits = 0;
     let mut limited_since = None;
@@ -492,12 +517,12 @@ async fn tool(name: &str, args: &Value, t: &mut Turn) -> Result<Value, String> {
             "suggested_max_usd": if t.paid { t.per_call } else { 0.0 },
             "per_call_max_usd": if t.paid { t.per_call } else { 0.0 },
         })),
-        "web_search" if t.web => tool_post(t.app, "/web_search", &json!({"query": s("query")}), 120).await,
+        "web_search" if t.web => tool_post(t, "/web_search", &json!({"query": s("query")}), 120).await,
         "web_search" => Err("Web search is not available.".into()),
         "search" | "inspect" if !t.catalog => Err("Tools are not available right now.".into()),
         "call" if !t.paid => Err("Running this tool needs a signed-in Obscurify account.".into()),
-        "search" => tool_post(t.app, "/search", &json!({"query": s("query"), "limit": args["limit"].as_u64().unwrap_or(8)}), 60).await.map(|v| v["tools"].clone()),
-        "inspect" => tool_post(t.app, "/inspect", &json!({"id": s("id")}), 60).await,
+        "search" => tool_post(t, "/search", &json!({"query": s("query"), "limit": args["limit"].as_u64().unwrap_or(8)}), 60).await.map(|v| v["tools"].clone()),
+        "inspect" => tool_post(t, "/inspect", &json!({"id": s("id")}), 60).await,
         "call" => {
             // The balance is the limit; `per_call` is only what an app of this vintage sends when
             // the model names no cap, and the server holds calls inside its own ceiling anyway.
@@ -509,7 +534,7 @@ async fn tool(name: &str, args: &Value, t: &mut Turn) -> Result<Value, String> {
             };
             let request_id = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
             let cap = max.map(|m| json!((m * 1e6).round() / 1e6)).unwrap_or(Value::Null);
-            let v = tool_post(t.app, "/call", &json!({"id": s("id"), "input": args["input"].clone(), "max_cost_usd": cap, "request_id": request_id}), 170).await?;
+            let v = tool_post(t, "/call", &json!({"id": s("id"), "input": args["input"].clone(), "max_cost_usd": cap, "request_id": request_id}), 170).await?;
             t.spent += v["cost_usd"].as_f64().unwrap_or(0.0);
             Ok(v)
         }
@@ -911,6 +936,9 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
             spent: if msg.spent > 0.0 { msg.spent } else { msg.runs.iter().map(|r| r.cost).sum() },
             result_chars: cfg.result_chars,
             server_off: server_tools_off(&app),
+            sealed: sealed_on(&app),
+            encrypted,
+            chat: chat_id.clone(),
             app,
         };
         let mut history = vec![json!({"role": "system", "content": setup.system})];

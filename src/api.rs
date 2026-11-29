@@ -185,6 +185,26 @@ fn offline() -> String { format!("0\u{1}{OFFLINE}") }
 /// The request may work if it's made again: no connection, or the server is briefly unavailable.
 pub fn transient(e: &str) -> bool { e.contains('\u{1}') && matches!(status_of(e).0, 0 | 408 | 429 | 502 | 503 | 504) }
 
+/// A request to an address outside Obscurify (the sealed tool VM, `sealed.rs`): through Tor while
+/// Tor is on, like every request, but with no cookie or session and never moved to a mirror.
+/// Returns the body as it came. Errors come as "status\x01message", a lost connection as status 0.
+pub async fn outside(method: &str, url: &str, headers: &[(&str, String)], body: Option<String>, timeout: u64) -> Result<String, String> {
+    let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+    let mut req = client().request(m, url).timeout(Duration::from_secs(timeout));
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    if let Some(b) = body {
+        req = req.header("Content-Type", "application/json").body(b);
+    }
+    let r = req.send().await.map_err(|_| offline())?;
+    let status = r.status().as_u16();
+    let text = r.text().await.map_err(|_| offline())?;
+    if (200..300).contains(&status) { return Ok(text) }
+    let v = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Err(format!("{status}\u{1}{}", error_text(status, &v, &text)))
+}
+
 static SESSION: Mutex<Option<String>> = Mutex::new(None);
 static CSRF: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 /// Set when the server says the session is over; the app goes back to sign-in.
@@ -1024,12 +1044,15 @@ fn spend_rest(r: reqwest::RequestBuilder, rest: bool) -> reqwest::RequestBuilder
 
 /// A signed-in POST to a web endpoint (`/web/...`), which wants the CSRF token as well as the
 /// session (Code Mode's tools).
-pub async fn web_post(path: &str, body: &Value, timeout: u64) -> Result<Value, String> {
+pub async fn web_post(path: &str, body: &Value, timeout: u64) -> Result<Value, String> { web_post_on(path, body, timeout, None).await }
+
+/// `web_post`, on chat `chat`'s private session (default: the chat whose requests are being made).
+pub async fn web_post_on(path: &str, body: &Value, timeout: u64, chat: Option<&str>) -> Result<Value, String> {
     // On a private session: the reply's own session for /web/replies/<id>, else this chat's.
     let reply = path.strip_prefix("/web/replies/").and_then(|r| r.split('/').next());
     let private = match reply {
         Some(id) => crate::private::reply_secret(id).await,
-        None => crate::private::secret().await,
+        None => crate::private::secret_for(chat).await,
     }
     .map_err(|e| format!("402\u{1}{e}"))?;
     if let Some(mut secret) = private {
@@ -1067,7 +1090,7 @@ pub async fn web_post(path: &str, body: &Value, timeout: u64) -> Result<Value, S
                 401 if reply.is_none() && attempt < TOP_UPS => crate::private::expired(&secret).await,
                 _ => return Err(format!("{status}\u{1}{}", error_text(status, &v, &text))),
             }
-            match crate::private::secret().await {
+            match crate::private::secret_for(chat).await {
                 Ok(Some(s)) => secret = s,
                 Ok(None) => break,
                 Err(e) => return Err(format!("402\u{1}{e}")),
