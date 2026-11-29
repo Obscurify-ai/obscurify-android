@@ -412,10 +412,10 @@ impl App {
         let now = *self.balance.peek();
         let next = now.map(|b| (b - cost).max(0.0));
         self.balance.set(next);
-        if let Some(rem) = next {
-            if rem < 0.25 {
-                self.low_balance.set(Some(rem));
-            }
+        if let Some(rem) = next
+            && rem < 0.25
+        {
+            self.low_balance.set(Some(rem));
         }
         bg(async move { private::note_cost(cost).await });
     }
@@ -1464,11 +1464,16 @@ fn Account() -> Element {
                             let name = x["name"].as_str().unwrap_or(tier_name(&id)).to_string();
                             let pay = id.clone();
                             let credit = x["included_credit"].as_f64().unwrap_or(0.0);
+                            let group = match id.as_str() {
+                                "casual" => Some("For chat"),
+                                "dev" => Some("For agents and coding tools"),
+                                _ => None,
+                            };
                             let what = match id.as_str() {
                                 // A plan with terms of its own (weekly limits, a bonus, usage only): the server words it.
                                 _ if x["own_words"].as_bool() == Some(true) || x["all_models"].as_bool() == Some(true) => x["description"].as_str().unwrap_or("").to_string(),
                                 "casual" => format!("Frontier models, {} of usage included", usd(credit)),
-                                "pro" => format!("API access, frontier and uncensored models, {} of usage included", usd(credit)),
+                                "pro" | "dev" | "max" => format!("API access, frontier and uncensored models, {} of usage included", usd(credit)),
                                 _ => "Pay only for what you use".to_string(),
                             };
                             // A plan worded by the server in parts: one point to a line, the terms under them, as on the web.
@@ -1477,6 +1482,9 @@ fn Account() -> Element {
                             } else { vec![] };
                             let terms = x["terms"].as_str().unwrap_or("").to_string();
                             rsx! {
+                                if let Some(heading) = group {
+                                    div { class: "muted", style: "margin-top: 10px; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em", "{heading}" }
+                                }
                                 div { class: "row",
                                     div { class: "grow",
                                         div { class: if on { "ok" } else { "" }, "{name} · {usd(fee)}/mo" }
@@ -1896,7 +1904,14 @@ fn capitalize(s: &str) -> String {
 }
 
 fn tier_name(t: &str) -> &'static str {
-    match t { "casual" => "Casual", "pro" => "Pro", "pay_as_you_go" => "Pay as you go", _ => "…" }
+    match t {
+        "casual" => "Basic",
+        "pro" => "Pro",
+        "dev" => "Dev",
+        "max" => "Max",
+        "pay_as_you_go" => "Pay as you go",
+        _ => "…",
+    }
 }
 
 // ---- add funds ----
