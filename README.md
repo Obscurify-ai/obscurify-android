@@ -83,7 +83,8 @@ when the notes are about something the Play app doesn't have (payments, uncensor
 | File | What |
 |---|---|
 | `src/main.rs` | `PLAY` (the Google Play build), app state, the JS bridge (links, Back, image picker, pinned scrolling), sign-in, sign-up, Account, Add funds and top-ups |
-| `src/chat.rs` | Chat, streaming, chats on the phone, model picker, safe markdown |
+| `src/chat.rs` | Chat, streaming, chats on the phone, conversation search, model-written titles, model picker, safe markdown |
+| `src/search.rs` | Hybrid conversation search: BM25 word-prefix ranking + local `BAAI/bge-small-en-v1.5` int8 embeddings on CPU |
 | `src/files.rs` | Reading attached files into text: PDF, spreadsheets, Word, PowerPoint, OpenDocument, text |
 | `src/code.rs` | Code Mode: the agent loop, the sandbox bridge, tools the model calls directly, budgets, runs on the message |
 | `src/tee.rs` | Encrypted: checking TEE replies against their receipts and attestation, the chip (sealing a request is `api::chat_encrypted`) |

@@ -1,0 +1,3 @@
+Search your chats from the menu by word or by meaning, on your phone with nothing sent to a server. Tap a result to jump to the message, or sort matches by Recent.
+
+Each chat's model now writes a short title after the first answer and updates it when a long chat compacts. Long-press a chat in the menu to rename it; your own title stays put.

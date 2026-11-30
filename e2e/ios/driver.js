@@ -243,9 +243,17 @@ async function controls() {
   await until(() => $('.drawer'), 5000, 'the drawer');
   const item = await until(() => byText('.drawer .item', 'This one fails first') || $('.drawer .item'), 10000, 'the chat in the drawer').catch(() => null);
   ok(!!item, 'the chat is listed in the drawer');
+  if ($('#chat-find')) {
+    await type('#chat-find', 'retry');
+    await until(() => $$('.drawer .item .snip').length > 0, 5000, 'search snippet').catch(() => {});
+    ok(/Answered on the retry/.test(text($('.drawer .item .snip'))), 'search finds conversation text with snippet');
+    if ($('.findbar .clear')) await click('.findbar .clear');
+    await sleep(300);
+  }
   const n = $$('.drawer .item').length;
-  if (item) {
-    item.querySelector('button.bare').click();
+  const delItem = $('.drawer .item');
+  if (delItem) {
+    delItem.querySelector('button.bare').click();
     await sleep(400);
     await click('.drawer .item button.danger', 'Delete');
     ok($$('.drawer .item').length === n - 1, 'the chat is deleted from the drawer');

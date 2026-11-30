@@ -205,13 +205,500 @@ fn save(mut app: App) {
     if c.messages.is_empty() || c.temp {
         return;
     }
+    let now = store::now();
     store::save(&format!("chat-{}.json", c.id), &c);
+    search_upsert(&c, now, app);
     let mut list = app.convs.write();
     list.retain(|m| m.id != c.id);
-    list.insert(0, Meta { id: c.id.clone(), title: c.title.clone(), updated: store::now() });
+    list.insert(0, Meta { id: c.id.clone(), title: c.title.clone(), updated: now });
     store::save("chats.json", &*list);
     drop(list);
     crate::sync::changed(app, &c.id);
+    if app.live.peek().is_none() {
+        maybe_title(app, &c.id);
+    }
+}
+
+// ---- Hybrid search (BM25 + local BAAI/bge-small-en-v1.5 embeddings) + model thread titles ------
+
+const VECTORS_FILE: &str = "search-vectors.bin";
+const MODEL_FILE: &str = "search-model-r1.bin";
+const MODEL_URL: &str = "/static/vendor/search-model/bge-small-en-v1.5-q8-r1.bin";
+const MAX_TITLE: usize = 70;
+
+struct SearchCache {
+    loaded: bool,
+    docs: Vec<crate::search::Doc>,
+    vecs: crate::search::VecStore,
+    qcache: std::collections::HashMap<String, [f32; 384]>,
+}
+
+fn search_cache() -> &'static std::sync::Mutex<SearchCache> {
+    static C: std::sync::OnceLock<std::sync::Mutex<SearchCache>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        std::sync::Mutex::new(SearchCache {
+            loaded: false,
+            docs: Vec::new(),
+            vecs: crate::search::VecStore::new(),
+            qcache: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn embedder_slot() -> &'static tokio::sync::Mutex<Option<std::sync::Arc<crate::search::Embedder>>> {
+    static E: std::sync::OnceLock<tokio::sync::Mutex<Option<std::sync::Arc<crate::search::Embedder>>>> = std::sync::OnceLock::new();
+    E.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+fn msg_plain(m: &Msg) -> String {
+    let mut t = if m.role == "assistant" { split_think(&m.content).1.trim().to_string() } else { m.content.trim().to_string() };
+    if m.role == "user" && !m.files.is_empty() {
+        let names = m.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(" ");
+        if !names.is_empty() {
+            if !t.is_empty() {
+                t.push('\n');
+            }
+            t.push_str(&names);
+        }
+    }
+    t
+}
+
+fn conv_to_doc(c: &Conv, updated: i64) -> crate::search::Doc {
+    let mut messages = Vec::new();
+    for (idx, m) in c.messages.iter().enumerate() {
+        if m.error || (m.role != "user" && m.role != "assistant") {
+            continue;
+        }
+        let text = msg_plain(m);
+        if text.is_empty() {
+            continue;
+        }
+        messages.push(crate::search::DocMsg { idx, you: m.role == "user", text, at: updated });
+    }
+    crate::search::Doc { id: c.id.clone(), title: c.title.clone(), updated, messages }
+}
+
+fn ensure_search_loaded(convs: &[Meta]) {
+    let mut g = search_cache().lock().unwrap();
+    if g.loaded {
+        return;
+    }
+    g.loaded = true;
+    if let Some(bytes) = store::load_bytes(VECTORS_FILE) {
+        g.vecs = crate::search::VecStore::from_bytes(&bytes);
+    }
+    let mut docs = Vec::with_capacity(convs.len());
+    for m in convs {
+        let c: Conv = store::load(&format!("chat-{}.json", m.id));
+        if !c.id.is_empty() {
+            docs.push(conv_to_doc(&c, m.updated));
+        }
+    }
+    let keep: std::collections::HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
+    if g.vecs.retain_ids(&keep) {
+        store::save_bytes(VECTORS_FILE, &g.vecs.to_bytes());
+    }
+    g.docs = docs;
+}
+
+pub(crate) fn search_upsert(c: &Conv, updated: i64, mut app: App) {
+    let doc = conv_to_doc(c, updated);
+    let mut g = search_cache().lock().unwrap();
+    if !g.loaded {
+        return;
+    }
+    if let Some(existing) = g.docs.iter_mut().find(|d| d.id == c.id) {
+        *existing = doc;
+    } else {
+        g.docs.insert(0, doc);
+    }
+    drop(g);
+    if !app.find.peek().trim().is_empty() && !crate::away() {
+        let next = *app.find_rev.peek() + 1;
+        app.find_rev.set(next);
+    }
+}
+
+pub(crate) fn search_remove(id: &str, mut app: App) {
+    let mut g = search_cache().lock().unwrap();
+    g.docs.retain(|d| d.id != id);
+    if g.vecs.remove_doc(id) {
+        store::save_bytes(VECTORS_FILE, &g.vecs.to_bytes());
+    }
+    drop(g);
+    if !app.find.peek().trim().is_empty() && !crate::away() {
+        let next = *app.find_rev.peek() + 1;
+        app.find_rev.set(next);
+    }
+}
+
+fn search_wipe(mut app: App) {
+    let mut g = search_cache().lock().unwrap();
+    g.docs.clear();
+    g.vecs.clear();
+    g.qcache.clear();
+    g.loaded = false;
+    drop(g);
+    store::remove(VECTORS_FILE);
+    store::remove(MODEL_FILE);
+    app.find.set(String::new());
+    app.find_recent.set(false);
+}
+
+async fn load_embedder() -> Option<std::sync::Arc<crate::search::Embedder>> {
+    let mut guard = embedder_slot().lock().await;
+    if let Some(ref e) = *guard {
+        return Some(e.clone());
+    }
+    let bytes = match store::load_bytes(MODEL_FILE) {
+        Some(b) => b,
+        None => {
+            let fetched = api::static_bytes(MODEL_URL).await.ok()?;
+            store::save_bytes(MODEL_FILE, &fetched);
+            fetched
+        }
+    };
+    let parsed = tokio::task::spawn_blocking(move || crate::search::Embedder::from_bytes(bytes)).await.ok()?.ok()?;
+    let arc = std::sync::Arc::new(parsed);
+    *guard = Some(arc.clone());
+    Some(arc)
+}
+
+fn kick_semantic(mut app: App, q: String) {
+    let q_trim = q.trim().to_string();
+    if q_trim.is_empty() {
+        return;
+    }
+    crate::bg(async move {
+        crate::sleep(150).await;
+        if app.find.peek().trim() != q_trim {
+            return;
+        }
+        let Some(emb) = load_embedder().await else { return };
+
+        // Embed the user's query first so existing vectors rank immediately.
+        let need_q = !search_cache().lock().unwrap().qcache.contains_key(&q_trim);
+        if need_q {
+            let e2 = emb.clone();
+            let qt = q_trim.clone();
+            if let Ok(qv) = tokio::task::spawn_blocking(move || e2.embed_query(&qt)).await {
+                let mut g = search_cache().lock().unwrap();
+                if g.qcache.len() >= 200
+                    && let Some(first) = g.qcache.keys().next().cloned()
+                {
+                    g.qcache.remove(&first);
+                }
+                g.qcache.insert(q_trim.clone(), qv);
+            }
+            if app.find.peek().trim() == q_trim && !crate::away() {
+                let next = *app.find_rev.peek() + 1;
+                app.find_rev.set(next);
+            }
+        }
+
+        // Backfill missing conversation chunks in small batches so queries never stall.
+        loop {
+            let batch: Vec<_> = {
+                let g = search_cache().lock().unwrap();
+                g.vecs.missing(&g.docs).into_iter().take(6).collect()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let e2 = emb.clone();
+            let Ok(done) = tokio::task::spawn_blocking(move || {
+                batch.into_iter().map(|p| { let v = e2.embed(&p.text); (p, v) }).collect::<Vec<_>>()
+            }).await else { break };
+            let bytes = {
+                let mut g = search_cache().lock().unwrap();
+                for (p, v) in done {
+                    g.vecs.put(p.id, p.seq, p.part, p.hash, &v);
+                }
+                g.vecs.to_bytes()
+            };
+            store::save_bytes(VECTORS_FILE, &bytes);
+            if !app.find.peek().trim().is_empty() && !crate::away() {
+                let next = *app.find_rev.peek() + 1;
+                app.find_rev.set(next);
+            }
+        }
+    });
+}
+
+fn query_drawer(app: App, convs: &[Meta], q: &str, recent: bool) -> Vec<(Meta, crate::search::Hit)> {
+    ensure_search_loaded(convs);
+    let q_trim = q.trim();
+    let (hits, needs_sem) = {
+        let g = search_cache().lock().unwrap();
+        let qv = g.qcache.get(q_trim);
+        let missing = !g.vecs.missing(&g.docs).is_empty();
+        let h = crate::search::search(
+            q_trim,
+            &g.docs,
+            if qv.is_some() { Some(&g.vecs) } else { None },
+            qv,
+            60,
+            recent,
+            store::now(),
+        );
+        (h, qv.is_none() || missing)
+    };
+    if needs_sem {
+        kick_semantic(app, q_trim.to_string());
+    }
+    let by_id: std::collections::HashMap<&str, &Meta> = convs.iter().map(|m| (m.id.as_str(), m)).collect();
+    hits.into_iter().filter_map(|h| by_id.get(h.id.as_str()).map(|&m| (m.clone(), h))).collect()
+}
+
+fn title_seq() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn title_tried() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn cancel_title(id: &str) {
+    let mut g = title_seq().lock().unwrap();
+    let e = g.entry(id.to_string()).or_insert(0);
+    *e += 1;
+}
+
+fn clean_title(raw: &str) -> Option<String> {
+    let (_, without_think) = split_think(raw);
+    let line = without_think.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let stripped = line
+        .strip_prefix("Title:")
+        .or_else(|| line.strip_prefix("title:"))
+        .unwrap_or(line)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '`' | '*' | '#' | '-') || c.is_whitespace())
+        .trim_end_matches('.')
+        .trim();
+    let count = stripped.chars().count();
+    (3..=MAX_TITLE).contains(&count).then(|| stripped.to_string())
+}
+
+fn initial_title_prompt(user_text: &str, assistant_text: &str) -> String {
+    let u: String = user_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(600).collect();
+    let a: String = assistant_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(800).collect();
+    format!(
+        "Write a short, specific title for this conversation based on the messages below. \
+         Concrete nouns, 3 to 7 words, at most 60 characters, same language as the conversation, no quotes, no trailing period. \
+         Reply with the title only.\n\nUser: {u}\nAssistant: {a}"
+    )
+}
+
+fn compaction_title_prompt(c: &Conv) -> String {
+    let summary: String = c.compaction.as_ref().map(|x| x.summary.chars().take(5000).collect()).unwrap_or_default();
+    let users: Vec<String> = c
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let line: String = msg_plain(m).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+            format!("- {line}")
+        })
+        .collect();
+    let last_reply: String = c
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .map(|m| {
+            let p = msg_plain(m);
+            let n = p.chars().count();
+            p.chars().skip(n.saturating_sub(1200)).collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "Write an updated title for this chat. Its old title was written from the first message; the chat may have grown since. \
+         Form: \"<overall subject>: <current focus>\" or just the subject when that says it all.\n\
+         The overall subject is what the WHOLE chat is about; take it from the old title and the summary, not from the last few messages. \
+         The current focus is what it is on now, in a few words. Concrete nouns, at most 60 characters, no quotes, no trailing period. \
+         If the old title still describes the chat, return it unchanged. Reply with the title only.\n\n\
+         Old title: {}\n{}\nLatest user messages:\n{}\n\nLatest assistant reply (end):\n{}",
+        c.title,
+        if summary.is_empty() { String::new() } else { format!("\nSummary of the conversation so far:\n{summary}\n") },
+        users.join("\n"),
+        last_reply
+    )
+}
+
+fn maybe_title(mut app: App, chat_id: &str) {
+    if needs_consent() {
+        return;
+    }
+    let c: Conv = store::load(&format!("chat-{chat_id}.json"));
+    if c.id.is_empty() || c.temp || c.messages.len() < 2 {
+        return;
+    }
+    if c.extra.get("titleSet").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some(last) = c.messages.last() else { return };
+    if last.role != "assistant" || last.error || !last.interrupted.is_empty() {
+        return;
+    }
+    let last_text = msg_plain(last);
+    if last_text.is_empty() || last.content == DECLINED || last.content.contains("cut short because your balance ran out") {
+        return;
+    }
+    let auto_title = c.extra.get("autoTitle").and_then(Value::as_str);
+    let auto_compacted = c.extra.get("autoTitleCompacted").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let compacted_through = c.compaction.as_ref().filter(|x| !x.summary.is_empty()).map_or(0, |x| x.through);
+    let user_msgs: Vec<&Msg> = c.messages.iter().filter(|m| m.role == "user").collect();
+
+    let needs_initial = auto_title.is_none() && user_msgs.len() == 1;
+    let needs_retitle = compacted_through > auto_compacted && auto_title.is_none_or(|a| a == c.title);
+    if !needs_initial && !needs_retitle {
+        return;
+    }
+    let try_key = format!("{chat_id}:{}", if needs_retitle { format!("c{compacted_through}") } else { "init".into() });
+    if !title_tried().lock().unwrap().insert(try_key) {
+        return;
+    }
+
+    let prompt = if needs_retitle {
+        compaction_title_prompt(&c)
+    } else {
+        initial_title_prompt(&msg_plain(user_msgs[0]), &last_text)
+    };
+
+    let raw_model = if !api::has_session() {
+        crate::FREE_MODEL.to_string()
+    } else if !last.model.is_empty() {
+        last.model.clone()
+    } else {
+        app.settings.peek().model.clone()
+    };
+    let encrypted = api::has_session() && app.settings.peek().encrypted;
+    let (model, max_tokens) = if let Some(base) = raw_model.strip_suffix(":thinking") {
+        if app.models.peek().iter().any(|m| m.id == base && (!encrypted || m.e2ee)) {
+            (base.to_string(), 80u32)
+        } else {
+            (raw_model, 512u32)
+        }
+    } else {
+        (raw_model, 80u32)
+    };
+
+    let seq = {
+        let mut g = title_seq().lock().unwrap();
+        let e = g.entry(chat_id.to_string()).or_insert(0);
+        *e += 1;
+        *e
+    };
+    let id = chat_id.to_string();
+
+    crate::bg(async move {
+        crate::sleep(150).await;
+        if title_seq().lock().unwrap().get(&id).copied() != Some(seq) {
+            return;
+        }
+        let mut body = json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        if encrypted {
+            encrypted_reasoning(&app, &model, &mut body);
+        }
+        let res = if encrypted {
+            api::title_encrypted(&body).await
+        } else {
+            api::title_post(&id, &body)
+                .await
+                .map(|v| v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string())
+        };
+        let Ok(raw) = res else { return };
+        if title_seq().lock().unwrap().get(&id).copied() != Some(seq) {
+            return;
+        }
+        let Some(new_title) = clean_title(&raw) else { return };
+
+        let mut stored: Conv = store::load(&format!("chat-{id}.json"));
+        if stored.id != id || stored.extra.get("titleSet").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        if let Some(prev_auto) = stored.extra.get("autoTitle").and_then(Value::as_str)
+            && prev_auto != stored.title
+        {
+            return;
+        }
+        stored.title = new_title.clone();
+        stored.extra.insert("autoTitle".into(), json!(new_title));
+        if compacted_through > 0 {
+            stored.extra.insert("autoTitleCompacted".into(), json!(compacted_through));
+        }
+        store::save(&format!("chat-{id}.json"), &stored);
+
+        let updated = {
+            let mut list = app.convs.peek().clone();
+            let mut ts = store::now();
+            if let Some(m) = list.iter_mut().find(|m| m.id == id) {
+                m.title = new_title.clone();
+                ts = m.updated;
+            }
+            store::save("chats.json", &list);
+            if !crate::away() {
+                app.convs.set(list);
+            }
+            ts
+        };
+        if app.conv.peek().id == id && !crate::away() {
+            let mut open = app.conv.write();
+            open.title = new_title;
+            open.extra.insert("autoTitle".into(), stored.extra["autoTitle"].clone());
+            if compacted_through > 0 {
+                open.extra.insert("autoTitleCompacted".into(), json!(compacted_through));
+            }
+        }
+        search_upsert(&stored, updated, app);
+        crate::sync::changed(app, &id);
+    });
+}
+
+fn rename_chat(mut app: App, id: &str, title: &str) {
+    let clean: String = title.trim().chars().take(120).collect();
+    if clean.is_empty() {
+        return;
+    }
+    cancel_title(id);
+    let mut stored: Conv = store::load(&format!("chat-{id}.json"));
+    if stored.id != id {
+        return;
+    }
+    stored.title = clean.clone();
+    stored.extra.insert("titleSet".into(), json!(true));
+    stored.extra.remove("autoTitle");
+    store::save(&format!("chat-{id}.json"), &stored);
+    let mut ts = store::now();
+    {
+        let mut list = app.convs.write();
+        if let Some(m) = list.iter_mut().find(|m| m.id == id) {
+            m.title = clean.clone();
+            ts = m.updated;
+        }
+        store::save("chats.json", &*list);
+    }
+    if app.conv.peek().id == id {
+        let mut open = app.conv.write();
+        open.title = clean;
+        open.extra.insert("titleSet".into(), json!(true));
+        open.extra.remove("autoTitle");
+    }
+    search_upsert(&stored, ts, app);
+    crate::sync::changed(app, id);
 }
 
 /// Runs `then` once no answer is streaming. One that is gets stopped first and is saved, as far
@@ -351,6 +838,9 @@ fn wipe(app: App) {
         }
         store::remove("chats.json");
         store::remove("settings.json");
+        title_seq().lock().unwrap().clear();
+        title_tried().lock().unwrap().clear();
+        search_wipe(app);
         // The synced copy goes too, or the chats would come straight back.
         bg(crate::sync::wipe());
         app.convs.set(vec![]);
@@ -362,7 +852,9 @@ fn wipe(app: App) {
 }
 
 fn delete(mut app: App, id: &str) {
+    cancel_title(id);
     store::remove(&format!("chat-{id}.json"));
+    search_remove(id, app);
     let mut list = app.convs.write();
     list.retain(|m| m.id != id);
     store::save("chats.json", &*list);
@@ -803,6 +1295,7 @@ fn send(mut app: App, text: String) {
     let files = std::mem::take(&mut *app.docs.write());
     {
         let mut c = app.conv.write();
+        cancel_title(&c.id);
         if c.title.is_empty() {
             c.title = text.trim().chars().take(60).collect();
             if c.title.is_empty() { c.title = files.first().map_or("Image".into(), |f| f.name.clone()) }
@@ -1332,7 +1825,7 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
     let mut reporting = use_signal(|| false);
     if m.role == "user" {
         return rsx! {
-            div { class: "msg user",
+            div { class: "msg user", "data-idx": "{i}",
                 for src in m.images.iter() { img { src: "{src}" } }
                 for d in m.files.iter() {
                     div { class: "doc", "📄 {d.name}" span { class: "muted", " · {d.kind}, {crate::files::size(d)}" if d.truncated { " (cut)" } } }
@@ -1347,7 +1840,7 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
     let fold = !m.searches.is_empty() || !reasoning.trim().is_empty() || !m.runs.is_empty();
     let fold_key = format!("{}-{i}", app.conv.peek().id);
     rsx! {
-        div { class: if m.error { "msg err" } else { "msg assistant" },
+        div { class: if m.error { "msg err" } else { "msg assistant" }, "data-idx": "{i}",
             // How it got the answer, in the order it happened: searches, then each step's
             // reasoning, what it said, and the tools and code it ran. Folded until opened.
             if fold {
@@ -1674,9 +2167,20 @@ fn Drawer() -> Element {
     let mut app = use_context::<App>();
     let mut confirm = use_signal(|| None::<String>);
     let mut wiping = use_signal(|| false);
+    let mut renaming = use_signal(|| None::<(String, String)>);
     let current = app.conv.read().id.clone();
     let temp = app.conv.read().temp;
     let encrypted = app.settings.read().encrypted && api::has_session();
+    let _rev = *app.find_rev.read();
+    let q = app.find.read().clone();
+    let recent = *app.find_recent.read();
+    let all_convs = app.convs.read().clone();
+    let searching = !q.trim().is_empty();
+    let rows: Vec<(Meta, Option<crate::search::Hit>)> = if searching {
+        query_drawer(app, &all_convs, &q, recent).into_iter().map(|(m, h)| (m, Some(h))).collect()
+    } else {
+        all_convs.iter().cloned().map(|m| (m, None)).collect()
+    };
     use crate::tor::Status;
     let tor = TOR.read().clone();
     let mut always = use_signal(crate::tor::always);
@@ -1684,7 +2188,9 @@ fn Drawer() -> Element {
         div { class: "veil", "data-back": "1", onclick: move |_| app.overlay.set(Overlay::None) }
         div { class: "drawer",
             div { class: "bar",
-                div { class: "title", style: "text-align: left; padding-left: 8px", "Chats" }
+                div { class: "title", style: "text-align: left; padding-left: 8px",
+                    if searching { "{rows.len()} found" } else { "Chats" }
+                }
                 button { class: "bare", onclick: move |_| { new_chat(app); app.overlay.set(Overlay::None) }, "New chat" }
             }
             // Quick controls, as on the web (which also has Local; the app has no local models).
@@ -1735,16 +2241,89 @@ fn Drawer() -> Element {
                     }
                 }
             }
+            if let Some((rid, draft)) = renaming() {
+                div { class: "wipe-ask",
+                    input { class: "field rename-input", value: "{draft}", placeholder: "Chat title",
+                        oninput: { let rid = rid.clone(); move |e| renaming.set(Some((rid.clone(), e.value()))) } }
+                    div { class: "row end",
+                        button { onclick: move |_| renaming.set(None), "Cancel" }
+                        button { class: "go", id: "rename-save", onclick: { let rid = rid.clone(); let draft = draft.clone(); move |_| {
+                            rename_chat(app, &rid, &draft);
+                            renaming.set(None);
+                        } }, "Save" }
+                    }
+                }
+            }
+            if !all_convs.is_empty() || !q.is_empty() {
+                div { class: "findbar",
+                    input {
+                        id: "chat-find",
+                        class: "find",
+                        r#type: "search",
+                        placeholder: "Search titles and chats",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        initial_value: "{q}",
+                        oninput: move |e| app.find.set(e.value()),
+                    }
+                    if !q.is_empty() {
+                        button {
+                            class: if recent { "chip on" } else { "chip" },
+                            aria_pressed: "{recent}",
+                            onclick: move |_| app.find_recent.set(!recent),
+                            "Recent"
+                        }
+                        button {
+                            class: "bare clear",
+                            aria_label: "Clear search",
+                            onclick: move |_| {
+                                app.find.set(String::new());
+                                js("const f = document.getElementById('chat-find'); if (f) f.value = '';");
+                            },
+                            "×"
+                        }
+                    }
+                }
+            }
             div { class: "scroll", style: "padding: 0",
-                if app.convs.read().is_empty() { p { class: "muted", style: "padding: 16px", if crate::sync::arriving() { "Loading chats…" } else { "No chats yet" } } }
-                for m in app.convs.read().clone() {
+                if all_convs.is_empty() { p { class: "muted", style: "padding: 16px", if crate::sync::arriving() { "Loading chats…" } else { "No chats yet" } } }
+                else if searching && rows.is_empty() { p { class: "muted", style: "padding: 16px", "No chats match" } }
+                for (m, hit) in rows {
                     div { key: "{m.id}", class: if m.id == current { "item on" } else { "item" },
-                        div { class: "grow", onclick: { let id = m.id.clone(); move |_| {
-                            let id = id.clone();
-                            after_answer(app, move |mut app| { if app.live.peek().is_none() { app.conv.set(Conv::load(&id)) } });
-                            app.overlay.set(Overlay::None)
-                        } }, "{m.title}" span { class: "when", {ago(m.updated)} } }
+                        div {
+                            class: "grow",
+                            "data-ctx": "1",
+                            oncontextmenu: { let id = m.id.clone(); let t = m.title.clone(); move |e| {
+                                e.prevent_default();
+                                renaming.set(Some((id.clone(), t.clone())));
+                            } },
+                            onclick: { let id = m.id.clone(); let jump = hit.clone(); move |_| {
+                                let id = id.clone();
+                                let jump = jump.clone();
+                                after_answer(app, move |mut app| {
+                                    if app.live.peek().is_none() {
+                                        app.conv.set(Conv::load(&id));
+                                        if let Some(h) = &jump {
+                                            let idx = h.msg_idx.map_or(-1i64, |i| i as i64);
+                                            let find_js = serde_json::to_string(&h.find).unwrap_or_else(|_| "\"\"".into());
+                                            if idx >= 0 || !h.find.is_empty() {
+                                                js(&format!("window.obsJump && obsJump({idx}, {find_js})"));
+                                            }
+                                        }
+                                    }
+                                });
+                                app.overlay.set(Overlay::None)
+                            } },
+                            div { class: "item-title", "{m.title}" }
+                            if let Some(ref h) = hit {
+                                if !h.snip.is_empty() {
+                                    span { class: "snip", if h.you { "You: {h.snip}" } else { "{h.snip}" } }
+                                }
+                            }
+                            span { class: "when", {ago(m.updated)} }
+                        }
                         if confirm.read().as_deref() == Some(&m.id) {
+                            button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { renaming.set(Some((id.clone(), t.clone()))); confirm.set(None) } }, "Rename" }
                             button { class: "danger", style: "padding: 4px 10px", onclick: { let id = m.id.clone(); move |_| { delete(app, &id); confirm.set(None) } }, "Delete" }
                         } else {
                             button { class: "bare", onclick: { let id = m.id.clone(); move |_| confirm.set(Some(id.clone())) }, "✕" }

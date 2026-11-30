@@ -43,7 +43,7 @@ const ATT_MIN: usize = 2048;
 const ATT_PREFIX: &str = "obscurify-att:";
 const PAD: usize = 4096;
 const MAX_RECORD: usize = 6 * 1024 * 1024;
-const META_FIELDS: [&str; 6] = ["title", "titleSet", "folder", "pinned", "model", "settings"];
+const META_FIELDS: [&str; 8] = ["title", "titleSet", "autoTitle", "autoTitleCompacted", "folder", "pinned", "model", "settings"];
 /// A web message field this app can't read, kept as it was.
 const STASH: &str = "_web_";
 
@@ -550,6 +550,7 @@ fn write(mut app: App, v: &Value) {
     }
     let Some((conv, updated)) = conv_from_web(v) else { return };
     store::save(&format!("chat-{}.json", conv.id), &conv);
+    crate::chat::search_upsert(&conv, updated, app);
     {
         let mut list = app.convs.write();
         list.retain(|m| m.id != conv.id);
@@ -564,6 +565,7 @@ fn write(mut app: App, v: &Value) {
 
 fn remove(mut app: App, id: &str) {
     store::remove(&format!("chat-{id}.json"));
+    crate::chat::search_remove(id, app);
     let mut list = app.convs.write();
     list.retain(|m| m.id != id);
     store::save("chats.json", &*list);

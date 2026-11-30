@@ -220,6 +220,7 @@ http.createServer((req, res) => {
     }
     if (!/chat\/completions$/.test(url.pathname)) return forward(req, res, body);
     const sent = JSON.parse(body.toString());
+    if (sent.stream === false && sent.max_tokens === 30) return forward(req, res, body);
     log.push(sent);
     // A connection that died without closing: the answer starts, and nothing more ever comes.
     if (silent > 0 && sent.stream !== false) { silent--; res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.flushHeaders(); }

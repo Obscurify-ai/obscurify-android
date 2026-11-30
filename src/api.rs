@@ -1014,3 +1014,112 @@ pub async fn web_post(path: &str, body: &Value, timeout: u64) -> Result<Value, S
     }
     Err("The request failed".into())
 }
+
+/// First-party static asset bytes (through Tor or mirrors when active, with no cookie).
+pub async fn static_bytes(path: &str) -> Result<Vec<u8>, String> {
+    let r = client().get(url(path)).timeout(Duration::from_secs(180)).go().await.map_err(|_| offline())?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    r.bytes().await.map(|b| b.to_vec()).map_err(|_| offline())
+}
+
+/// Non-streaming background title request for `chat_id`: uses `chat_id`'s private session (without
+/// topping up on 402 or showing a refill wait), cookie session when private sessions are off, or
+/// the guest route when signed out.
+pub async fn title_post(chat_id: &str, body: &Value) -> Result<Value, String> {
+    consent()?;
+    let mut body = body.clone();
+    play_guard(&mut body);
+    if !has_session() {
+        return guest_post("/anon/chat/completions", &body, 45).await;
+    }
+    match crate::private::secret_for_quiet(chat_id).await? {
+        Some(secret) => {
+            let mut passes = 0;
+            let mut none: Vec<String> = Vec::new();
+            loop {
+                let r = client()
+                    .post(url("/web/chat/completions"))
+                    .timeout(Duration::from_secs(45))
+                    .bearer_auth(&secret)
+                    .json(&body)
+                    .go()
+                    .await
+                    .map_err(|_| offline())?;
+                let status = r.status().as_u16();
+                let wanted = header(&r, PASS_REQUIRED);
+                let text = r.text().await.map_err(|_| offline())?;
+                let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if (200..300).contains(&status) {
+                    return Ok(v);
+                }
+                if status == 403 && passes < 4 && let Some(label) = wanted {
+                    if crate::private::needs_pass(&secret, &label).await {
+                        passes += 1;
+                        continue;
+                    }
+                    if !none.contains(&label) {
+                        none.push(label);
+                        continue;
+                    }
+                }
+                return Err(error_text(status, &v, &text));
+            }
+        }
+        None => web_post("/web/chat/completions", &body, 45).await,
+    }
+}
+
+/// End-to-end encrypted background title completion (`background: false`, decrypted in memory).
+pub async fn title_encrypted(body: &Value) -> Result<String, String> {
+    consent()?;
+    let model = body["model"].as_str().unwrap_or_default().to_string();
+    let nonce = obscurify_tee_verify::new_nonce();
+    let route = [("X-Obscurify-TEE-Route", E2EE_ROUTE.to_string())];
+    let path = format!("/web/tee/attestation?model={}&nonce={nonce}", crate::tee::urlencoding(&model));
+    let (200, attestation) = web_get(&path, &route, 60).await.map_err(|_| OFFLINE.to_string())? else {
+        return Err("attestation failed".into());
+    };
+    let attested = obscurify_tee_verify::verify_attestation(&attestation, &nonce, &verifier_options()).await;
+    let Some(key) = attested.e2ee_public_key.clone().filter(|_| attested.verified) else {
+        return Err("attestation did not verify".into());
+    };
+    let mut out = body.clone();
+    play_guard(&mut out);
+    if let Some(o) = out.as_object_mut() {
+        for k in ["web_search", "thread", "tee_verify", "tools", "tool_choice", "background"] {
+            o.remove(k);
+        }
+    }
+    out["stream"] = json!(true);
+    out["stream_options"] = json!({"include_usage": true});
+    let session = obscurify_tee_verify::e2ee::Session::new();
+    let sealed = session.encrypt_request(&key, &out.to_string()).map_err(|e| e.to_string())?;
+    let headers = [
+        (obscurify_tee_verify::e2ee::HEADER_CLIENT_KEY, session.public_key_hex().to_string()),
+        (obscurify_tee_verify::e2ee::HEADER_MODEL_KEY, key),
+        (obscurify_tee_verify::e2ee::HEADER_SIGNING_ALGO, obscurify_tee_verify::e2ee::SIGNING_ALGO.to_string()),
+    ];
+    let r = post_raw_chat(sealed.body, &headers).await?;
+    let mut stream = ReplyStream::new(r);
+    stream.session = Some(session);
+    let mut text = String::new();
+    while let Some(chunk) = stream.next(&|| false).await {
+        let bytes = chunk?;
+        let plain = String::from_utf8_lossy(&bytes);
+        for line in plain.lines() {
+            let Some(rest) = line.strip_prefix("data:") else { continue };
+            let data = rest.trim();
+            if data == "[DONE]" {
+                return Ok(text);
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data)
+                && let Some(c) = v["choices"][0]["delta"]["content"].as_str()
+            {
+                text.push_str(c);
+            }
+        }
+    }
+    Ok(text)
+}

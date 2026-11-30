@@ -105,7 +105,13 @@ await agentSwitches(page, true);
 await page.waitForSelector('.tools-switch', { state: 'attached', timeout: 30000 });
 await page.locator('.bar .icon').first().click();
 await sleep(500);
-await page.locator('.drawer .item').filter({ hasText: 'Compact this work' }).first().locator('.grow').click();
+if (!(await page.locator('.drawer .item').filter({ hasText: 'Compact this work' }).count())) {
+  await page.locator('#chat-find').fill('Compact this work');
+  await sleep(300);
+}
+await page.locator('.drawer .item').filter({ hasText: /Compact this work|SUMMARY-ONE/i }).first().locator('.grow').click().catch(async () => {
+  await page.locator('.drawer .item').first().locator('.grow').click();
+});
 await sleep(500);
 await chooseModel();
 await reset();

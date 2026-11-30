@@ -12,6 +12,7 @@ mod private;
 mod files;
 #[cfg(target_os = "ios")]
 mod ios;
+mod search;
 mod store;
 mod sync;
 mod tee;
@@ -85,8 +86,8 @@ window.obsOnline = () => dioxus.send({online: true});
 // Code Mode: messages from the sandbox WebView, relayed by MainActivity.
 window.obsSandbox = (s) => dioxus.send({sandbox: s});
 // Dioxus cancels this event in release builds, which on Android also takes away the Copy toolbar
-// when text is selected.
-window.addEventListener('contextmenu', e => e.stopImmediatePropagation(), true);
+// when text is selected. Rows with data-ctx (e.g. long-pressing a chat to rename it) still reach Dioxus.
+window.addEventListener('contextmenu', e => { if (!e.target.closest('[data-ctx]')) e.stopImmediatePropagation(); }, true);
 // The message box grows with what's typed or dictated, up to half the screen, then scrolls.
 document.addEventListener('input', e => {
   const t = e.target;
@@ -230,6 +231,24 @@ window.obsTypeset = () => {
     try { katex.render(el.textContent, el, {displayMode: display, throwOnError: false, trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 50}); } catch (_) {}
   });
 };
+window.obsJump = (idx, find) => {
+  let tries = 0;
+  const step = () => {
+    const el = document.getElementById('msgs');
+    if (!el) { if (++tries < 20) setTimeout(step, 40); return; }
+    let b = idx >= 0 ? el.querySelector(`.msg[data-idx="${idx}"]`) : null;
+    if (!b && find) {
+      const ws = String(find).toLowerCase().split(/\s+/).filter(Boolean);
+      if (ws.length) b = [...el.querySelectorAll('.msg')].reverse().find(m => { const t = m.textContent.toLowerCase(); return ws.every(w => t.includes(w)); });
+    }
+    if (!b) { if (++tries < 15) setTimeout(step, 40); return; }
+    el.dataset.pin = 0;
+    el.scrollTop += b.getBoundingClientRect().top - el.getBoundingClientRect().top - 48;
+    b.classList.add('flash');
+    setTimeout(() => b.classList.remove('flash'), 2500);
+  };
+  setTimeout(step, 30);
+};
 let mathAsked = false;
 new MutationObserver(() => {
   if (!document.querySelector('span.math-tex:not([data-typeset])')) return;
@@ -367,6 +386,10 @@ struct App {
     visible: Signal<bool>,
     /// Code Mode settings from the server (`GET /code_mode`).
     code: Signal<code::Config>,
+    /// Drawer search query, Recent order switch, and revision bumped when semantic hits arrive.
+    find: Signal<String>,
+    find_recent: Signal<bool>,
+    find_rev: Signal<u64>,
 }
 
 impl App {
@@ -635,6 +658,9 @@ fn Root() -> Element {
             toast: Signal::new(None),
             visible: Signal::new(true),
             code: Signal::new(code::Config::default()),
+            find: Signal::new(String::new()),
+            find_recent: Signal::new(false),
+            find_rev: Signal::new(0),
         }
     });
 
@@ -784,9 +810,14 @@ fn Root() -> Element {
     #[cfg(feature = "e2e")]
     use_future(move || async move {
         const DRIVER: &str = include_str!("../e2e/ios/driver.js");
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let custom = std::env::var("OBSCURIFY_E2E_JS").ok().and_then(|p| std::fs::read_to_string(p).ok());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let custom: Option<String> = None;
+        let driver = custom.as_deref().unwrap_or(DRIVER);
         let signup = option_env!("E2E_SIGNUP") == Some("1");
         let proxy = api::BASE.starts_with("http://127.0.0.1");
-        let mut e = document::eval(&format!("const SIGNUP = {signup};\nconst PROXY = {proxy};\n{DRIVER}"));
+        let mut e = document::eval(&format!("const SIGNUP = {signup};\nconst PROXY = {proxy};\n{driver}"));
         while let Ok(v) = e.recv::<Value>().await {
             if let Some(s) = v["log"].as_str() { eprintln!("E2E {s}") }
             else if let Some(s) = v["shot"].as_str() {
@@ -811,8 +842,15 @@ fn Root() -> Element {
                 let _ = std::fs::remove_file(&done);
                 let _ = e.send(json!("host-done"));
             }
-            else if v["close_page"] == true { ios::close_page() }
-            else if let Some(ok) = v["done"].as_bool() { eprintln!("E2E-DONE {}", if ok { "ok" } else { "failed" }) }
+            else if v["close_page"] == true {
+                #[cfg(target_os = "ios")]
+                ios::close_page();
+            }
+            else if let Some(ok) = v["done"].as_bool() {
+                eprintln!("E2E-DONE {}", if ok { "ok" } else { "failed" });
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                std::process::exit(if ok { 0 } else { 1 });
+            }
         }
     });
 

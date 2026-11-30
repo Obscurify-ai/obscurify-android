@@ -37,7 +37,7 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
 /// could be restored onto another phone already signed in), and the chats themselves (Tony, 2026-11-23).
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub const NOT_BACKED_UP: &[&str] =
-    &["session.json", "unlinkable-seed.json", "unlinkable-state.json", "sync-seed.json", "chats.json", "pending.json"];
+    &["session.json", "unlinkable-seed.json", "unlinkable-state.json", "sync-seed.json", "chats.json", "pending.json", "search-vectors.bin"];
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 fn not_backed_up(name: &str) -> bool {
@@ -64,6 +64,22 @@ pub fn exclude_secrets_from_backup() {
     #[cfg(target_os = "ios")]
     for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
         if not_backed_up(&e.file_name().to_string_lossy()) { crate::ios::exclude_from_backup(&e.path()) }
+    }
+}
+
+pub fn load_bytes(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(dir().join(name)).ok()
+}
+
+pub fn save_bytes(name: &str, bytes: &[u8]) {
+    let path = dir().join(name);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+        #[cfg(target_os = "ios")]
+        if not_backed_up(name) {
+            crate::ios::exclude_from_backup(&path)
+        }
     }
 }
 

@@ -256,10 +256,23 @@ pub async fn money_added() {
 }
 
 async fn open() -> Result<Option<String>, String> {
+    let chat = CHAT.lock().unwrap().clone();
+    open_for(&chat).await
+}
+
+/// Session secret for `chat_id` without showing a refill banner: `Ok(None)` when private sessions
+/// are off, `Err` when private sessions are on and no session is funded.
+pub async fn secret_for_quiet(chat_id: &str) -> Result<Option<String>, String> {
+    if !on() || !api::has_session() {
+        return Ok(None);
+    }
+    open_for(chat_id).await?.map(Some).ok_or_else(|| USED_UP.into())
+}
+
+async fn open_for(chat: &str) -> Result<Option<String>, String> {
     let mut g = ready().await.ok_or(NOT_STARTED)?;
     let m = g.as_mut().ok_or(NOT_STARTED)?;
-    let chat = CHAT.lock().unwrap().clone();
-    let s = m.session(&chat).await.ok();
+    let s = m.session(chat).await.ok();
     save(m);
     Ok(s)
 }
