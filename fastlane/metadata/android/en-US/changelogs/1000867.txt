@@ -1,0 +1,1 @@
+Opening a saved chat or reopening the app after an update now keeps the model that conversation was using instead of resetting it to the default model.

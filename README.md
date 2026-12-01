@@ -138,6 +138,7 @@ adb root; node account-code.mjs           # account codes: sign-up makes a 20-ch
 adb root; DB=… node private.mjs      # private sessions: number made on the phone, only a key sent; chat with a session secret and no cookie, not charged to the account, each chat on its own session; a 402 (a pricey model's hold, and one injected on a tool call) tops the session up and asks again; wiped app signs in and gets every millicent back (test APK with OBSCURIFY_API=http://127.0.0.1:8231: the test records what leaves the phone)
 UPSTREAM_PORT=… DB=… node private-refused.mjs  # a chat that can't go privately is not sent and says why; free models with no money; the last cents spent; money added elsewhere found the moment a message needs it (test APK with OBSCURIFY_API=http://127.0.0.1:8232)
 UPSTREAM_PORT=… DB=… node private-timing.mjs  # a chat that needs more than the wallet holds is funded at once: no wait, $5 taken (a fixed size), sent privately (test APK with OBSCURIFY_API=http://127.0.0.1:8232)
+ACCOUNT=… node chat-model.mjs            # reopening the app or opening a saved chat from the drawer restores that chat's model instead of overwriting it with the default or favorite (desktop harness: node desktop-chat-model.mjs)
 ```
 
 ## License

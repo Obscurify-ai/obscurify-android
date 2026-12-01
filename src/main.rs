@@ -629,10 +629,14 @@ fn Root() -> Element {
     }));
     let app = use_context_provider(|| {
         let convs: Vec<Meta> = store::load("chats.json");
-        let settings: Settings = store::load("settings.json");
+        let mut settings: Settings = store::load("settings.json");
         let conv = convs.first().map_or_else(Conv::new, |m| Conv::load(&m.id));
+        let signed_in = api::restore();
+        if signed_in && !settings.encrypted && let Some(m) = chat::conv_model(&conv) {
+            settings.model = m;
+        }
         App {
-            screen: Signal::new(if api::restore() { Screen::Chat } else { Screen::Login }),
+            screen: Signal::new(if signed_in { Screen::Chat } else { Screen::Login }),
             overlay: Signal::new(Overlay::None),
             settings: Signal::new(settings),
             models: Signal::new(vec![]),

@@ -728,18 +728,55 @@ fn new_chat(app: App) {
 /// Set once the app has opened on its starting model, so later plan refreshes leave the pick alone.
 pub static PLAN_DEFAULT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// As the web chat does on each page load: when the app starts or someone signs in, open on the
-/// first usable favorite, else the plan's default (Pro: GLM 5.3 Uncensored, Casual: Claude Opus).
-/// Runs once both the catalogue and the plan have loaded; pay-as-you-go keeps its model.
+/// The model a conversation last used: the latest assistant reply's model, else the synced web
+/// conversation's `model` field, else any earlier message's model.
+pub fn conv_model(c: &Conv) -> Option<String> {
+    if let Some(m) = c.messages.iter().rev().find(|m| m.role == "assistant")
+        && !m.model.is_empty()
+    {
+        return Some(m.model.clone());
+    }
+    if let Some(m) = c.extra.get("model").and_then(Value::as_str).filter(|s| !s.is_empty() && !s.starts_with("local:")) {
+        return Some(m.to_string());
+    }
+    c.messages.iter().rev().find(|m| !m.model.is_empty()).map(|m| m.model.clone())
+}
+
+/// Restores the model a saved conversation was using, when this account can still use it.
+pub fn restore_conv_model(mut app: App, conv: &Conv) {
+    if !api::has_session() {
+        return;
+    }
+    let Some(id) = conv_model(conv) else { return };
+    if app.models.peek().is_empty() {
+        if app.settings.peek().encrypted {
+            return;
+        }
+    } else if !usable(&app, &id) {
+        return;
+    }
+    if app.settings.peek().model != id {
+        app.settings.write().model = id;
+        app.save_settings();
+    }
+}
+
+/// As the web chat does on each page load: when the app starts or someone signs in, keep the open
+/// conversation's model if it is still usable; otherwise open on the first usable favorite, else
+/// the plan's default (Pro: GLM 5.3 Uncensored, Casual: Claude Opus). Runs once both the catalogue
+/// and the plan have loaded; pay-as-you-go keeps its model.
 pub fn open_on_plan_default(mut app: App) {
     use std::sync::atomic::Ordering::SeqCst;
     if app.access.peek().is_none() || app.models.peek().is_empty() || PLAN_DEFAULT_DONE.swap(true, SeqCst) {
         return;
     }
-    let pick = first_usable_favorite(&app).or_else(|| {
-        let defaults = app.plan_defaults.peek();
-        defaults.iter().find(|id| usable(&app, id)).cloned()
-    });
+    let pick = conv_model(&app.conv.peek())
+        .filter(|id| usable(&app, id))
+        .or_else(|| first_usable_favorite(&app))
+        .or_else(|| {
+            let defaults = app.plan_defaults.peek();
+            defaults.iter().find(|id| usable(&app, id)).cloned()
+        });
     if let Some(id) = pick
         && app.settings.peek().model != id
     {
@@ -2302,7 +2339,9 @@ fn Drawer() -> Element {
                                 let jump = jump.clone();
                                 after_answer(app, move |mut app| {
                                     if app.live.peek().is_none() {
-                                        app.conv.set(Conv::load(&id));
+                                        let conv = Conv::load(&id);
+                                        restore_conv_model(app, &conv);
+                                        app.conv.set(conv);
                                         if let Some(h) = &jump {
                                             let idx = h.msg_idx.map_or(-1i64, |i| i as i64);
                                             let find_js = serde_json::to_string(&h.find).unwrap_or_else(|_| "\"\"".into());

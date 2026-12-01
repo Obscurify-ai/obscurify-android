@@ -386,7 +386,9 @@ fn conv_to_web(c: &Conv, updated: i64) -> Value {
         let made = c.id.strip_prefix('c').and_then(|t| t.parse::<i64>().ok()).unwrap_or(updated);
         o.insert("createdAt".into(), json!(made));
     }
-    if !o.contains_key("model") && let Some(m) = c.messages.iter().rev().find(|m| !m.model.is_empty()) {
+    if let Some(m) = c.messages.iter().rev().find(|m| m.role == "assistant").filter(|m| !m.model.is_empty()) {
+        o.insert("model".into(), json!(m.model));
+    } else if !o.contains_key("model") && let Some(m) = c.messages.iter().rev().find(|m| !m.model.is_empty()) {
         o.insert("model".into(), json!(m.model));
     }
     Value::Object(o)
@@ -559,6 +561,7 @@ fn write(mut app: App, v: &Value) {
         store::save("chats.json", &*list);
     }
     if app.conv.peek().id == conv.id && app.live.peek().is_none() && *app.conv.peek() != conv {
+        crate::chat::restore_conv_model(app, &conv);
         app.conv.set(conv);
     }
 }
