@@ -2092,9 +2092,6 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
             }
             if m.compacted { p { class: "compacted", "Compacted earlier work to save context" } }
             if !live && !m.tee.is_empty() { crate::tee::Chip { steps: m.tee.clone() } }
-            if !m.interrupted.is_empty() {
-                p { class: "interrupted", "Stopped early: {m.interrupted} Everything so far is kept." }
-            }
             if m.error { p { "{m.content}" } }
             else if *raw.read() { pre { class: "raw", "{m.content}" } }
             else { div { class: if live { "live" } else { "" }, dangerous_inner_html: "{html}" } }

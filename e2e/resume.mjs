@@ -41,8 +41,7 @@ let reqs = await log();
 ok(reqs.length === 10, `a failed step retries, tells the model twice, then stops (${reqs.length} requests)`);
 ok(hasTool(reqs[9], '7006652'), 'the retries carry the tool result: nothing runs again');
 ok(reqs[4].messages.at(-1).content.includes('partial tool call received'), 'the model is told the error');
-const note = await page.locator('.interrupted').textContent();
-ok(note.includes('partial tool call received') && note.includes('kept'), 'it says what happened: ' + note);
+ok(await page.getByRole('button', { name: 'Continue' }).isVisible() && await page.locator('.interrupted').count() === 0, 'Continue button is shown with no yellow notice');
 ok(await page.locator('.run').count() === 1, 'the run is still on screen');
 shot('resume-stopped');
 
@@ -55,7 +54,7 @@ reqs = await log();
 ok(hasTool(reqs[0], '7006652'), 'Continue sends the tool result it already has');
 ok(await page.locator('.run').count() === 1 && reqs.length === 1, 'the code is not run again');
 ok((await page.locator('.msg.assistant').last().textContent()).replace(/,/g, '').includes('7006652'), 'and the answer finishes');
-ok(await page.locator('.interrupted').count() === 0, 'the note is gone');
+ok(await page.getByRole('button', { name: 'Continue' }).count() === 0, 'Continue button is gone');
 
 // 3. Retry is only for failures: a finished answer has none, a failed one does.
 ok(await page.locator('.meta button', { hasText: 'Retry' }).count() === 0, 'a finished answer offers no Retry');
@@ -76,7 +75,7 @@ await fresh();
 await set(1, 99);
 await say(PROMPT);
 await idle();
-await page.waitForSelector('.interrupted');
+await page.getByRole('button', { name: 'Continue' }).waitFor();
 await set(0, 0);
 await say('What value did the code print? Reply with only the number, do not run anything.');
 await idle();
@@ -111,8 +110,8 @@ for (let i = 0; i < 120 && (await log()).length < 2; i++) await sleep(1000);
 ok((await log()).length === 2, 'the run finished and the next step is hanging');
 await sleep(500);
 ({ page } = await launch(false));
-await page.waitForSelector('.interrupted', { timeout: 30000 });
-ok((await page.locator('.interrupted').textContent()).includes('closed') && await page.locator('.run').count() === 1, 'a killed app comes back with the run and Continue');
+await page.getByRole('button', { name: 'Continue' }).waitFor({ timeout: 30000 });
+ok(await page.locator('.interrupted').count() === 0 && await page.locator('.run').count() === 1, 'a killed app comes back with the run and Continue');
 await set(0, 0);
 await page.waitForSelector('.tools-switch', { state: 'attached', timeout: 20000 });
 await page.getByRole('button', { name: 'Continue' }).click();
