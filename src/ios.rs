@@ -45,6 +45,9 @@ unsafe extern "C" {
 // BGTaskScheduler, for the continued processing task an answer asks for (iOS 26).
 #[link(name = "BackgroundTasks", kind = "framework")]
 unsafe extern "C" {}
+// StoreKit, for the user's App Store storefront (US storefront allows external upgrade links).
+#[link(name = "StoreKit", kind = "framework")]
+unsafe extern "C" {}
 
 /// What the native side does goes to stderr (the simulator run in CI keeps it, tools/ios.sh) and to
 /// the system log (a phone's, read over USB). The clock is the device's uptime since the first line,
@@ -136,6 +139,34 @@ fn on_main(f: impl FnOnce(MainThreadMarker) + Send + 'static) {
 
 pub fn open(url: &str) {
     if webbrowser::open(url).is_err() { log("couldn't open a link") }
+}
+
+#[cfg(feature = "e2e")]
+static E2E_US_STOREFRONT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "e2e")]
+pub fn set_e2e_us_storefront(v: Option<bool>) {
+    E2E_US_STOREFRONT.store(match v { None => 0, Some(false) => 1, Some(true) => 2 }, Ordering::Relaxed);
+}
+
+/// True when the user's App Store storefront is the United States (`SKStorefront.countryCode == "USA"`).
+/// Fails closed (`false`) when no storefront is available (simulator or non-US region).
+pub fn us_storefront() -> bool {
+    #[cfg(feature = "e2e")]
+    if let Some(v) = E2E_US_STOREFRONT.load(Ordering::Relaxed).checked_sub(1) {
+        return v != 0;
+    }
+    let code: Option<String> = objc2::rc::autoreleasepool(|_| unsafe {
+        let queue: *mut AnyObject = msg_send![class!(SKPaymentQueue), defaultQueue];
+        let sf: *mut AnyObject = if queue.is_null() { std::ptr::null_mut() } else { msg_send![queue, storefront] };
+        let code: Option<Retained<NSString>> = if sf.is_null() { None } else { msg_send![sf, countryCode] };
+        code.map(|c| c.to_string())
+    });
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log(&format!("storefront: {}", code.as_deref().unwrap_or("none")));
+    }
+    code.as_deref() == Some("USA")
 }
 
 pub fn copy(text: &str) {

@@ -57,6 +57,16 @@ pub const PLAY: bool = cfg!(feature = "play");
 /// The iPhone app: the store build (`PLAY`), with the native glue in ios.rs instead of MainActivity.kt.
 pub const IOS: bool = cfg!(target_os = "ios");
 
+/// Whether this store build may link out to obscurify.ai to add funds or change plans.
+/// Apple Guidelines 3.1.1(a) and 3.1.3(a) permit external purchase links on the US App Store
+/// storefront with no entitlement or IAP; non-US storefronts and Google Play still forbid them.
+pub(crate) fn web_upgrade_allowed() -> bool {
+    #[cfg(target_os = "ios")]
+    { ios::us_storefront() }
+    #[cfg(not(target_os = "ios"))]
+    { false }
+}
+
 // ---- JS bridge: links, Back, visibility, picked images, the chat pinned to the bottom ----
 
 /// iOS has no MainActivity to say the network is back: the WebView's own event does. And no
@@ -668,7 +678,10 @@ fn Root() -> Element {
         }
     });
 
-    use_hook(move || if tor::wanted() { chat::watch_tor(app) });
+    use_hook(move || {
+        if tor::wanted() { chat::watch_tor(app) }
+        if IOS { let _ = web_upgrade_allowed(); }
+    });
     use_future(move || async move {
         let mut app = app;
         if *app.screen.peek() == Screen::Chat {
@@ -849,6 +862,12 @@ fn Root() -> Element {
             else if v["close_page"] == true {
                 #[cfg(target_os = "ios")]
                 ios::close_page();
+            }
+            else if let Some(val) = v.get("us_storefront") {
+                #[cfg(target_os = "ios")]
+                ios::set_e2e_us_storefront(val.as_bool());
+                #[cfg(not(target_os = "ios"))]
+                let _ = val;
             }
             else if let Some(ok) = v["done"].as_bool() {
                 eprintln!("E2E-DONE {}", if ok { "ok" } else { "failed" });
@@ -1453,6 +1472,7 @@ fn Account() -> Element {
     let t = tier.read().clone();
     let current = t["tier"].as_str().unwrap_or("").to_string();
     let w = app.wallet.read().clone();
+    let web_upgrade = PLAY && web_upgrade_allowed();
 
     rsx! {
         div { class: "screen", "data-back": "1",
@@ -1466,13 +1486,17 @@ fn Account() -> Element {
                     h2 { "Balance" }
                     div { class: "row",
                         div { class: "grow big", {(*app.balance.read()).map(usd).unwrap_or("…".into())} }
-                        if !PLAY { button { class: "go", onclick: move |_| { let mut s = app.screen; s.set(Screen::Funds) }, "Add funds" } }
+                        if !PLAY {
+                            button { class: "go", onclick: move |_| { let mut s = app.screen; s.set(Screen::Funds) }, "Add funds" }
+                        } else if web_upgrade {
+                            button { class: "go", onclick: move |_| open_url(&format!("{}/account", api::BASE)), "Add funds" }
+                        }
                     }
                     if w.held_cents() > 0 && !PLAY {
                         p { class: "muted", "{cents(w.held_cents())} received and waiting to be added to your balance." }
                     }
                     // Play allows saying where to pay, as plain text: no link, no button.
-                    // The App Store doesn't allow even this much (guideline 3.1.3(f): no call to buy outside the app).
+                    // Outside the US storefront, the App Store doesn't allow even this much (guideline 3.1.3(f)).
                     if PLAY && !IOS { p { class: "muted", "Add funds and change plans on the website, obscurify.ai." } }
                 }
                 div { class: "section",
@@ -1492,6 +1516,15 @@ fn Account() -> Element {
                         }
                         if let Some(d) = t["next_charge_date"].as_str() { p { class: "muted", "Renews {d.get(..10).unwrap_or(d)} from your balance" } }
                         p { class: "muted", "Tokens this period: {t[\"input_tokens_used\"]} in, {t[\"output_tokens_used\"]} out" }
+                    }
+                    if web_upgrade {
+                        div { class: "row", style: "border: 0; padding: 8px 0 0",
+                            button {
+                                class: "go",
+                                onclick: move |_| open_url(&format!("{}/account#tierSection", api::BASE)),
+                                if matches!(current.as_str(), "" | "pay_as_you_go") { "Upgrade plan" } else { "Change plan" }
+                            }
+                        }
                     }
                     for x in if PLAY { vec![] } else { tiers.read()["tiers"].as_array().cloned().unwrap_or_default() } {
                         {

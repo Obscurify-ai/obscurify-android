@@ -325,13 +325,27 @@ async function account() {
   await shot('models');
   await click('.drawer .bar .icon');
 
-  // Account: no way to pay, and Delete account.
+  // Account: non-US storefront (simulator default: no storefront) hides Add funds and Upgrade plan.
   await click('.bar .icon');
   await click('.drawer .foot button');
   await until(() => $('.big'), 30000, 'Account');
   await sleep(1500);
-  ok(!byText('button', 'Add funds') && !byText('p', 'Add funds'), 'Account: no Add funds, and no word about buying elsewhere (3.1.3(f))');
+  ok(!byText('button', 'Add funds') && !byText('button', 'Upgrade plan') && !byText('button', 'Change plan') && !byText('p', 'Add funds'),
+    'Account: non-US storefront hides Add funds, Upgrade plan and buy-elsewhere text (3.1.3(f))');
   await shot('account');
+
+  // US storefront (3.1.1(a)/3.1.3(a)): Add funds and Upgrade plan link out to obscurify.ai/account.
+  dioxus.send({us_storefront: true});
+  await sleep(200);
+  await click('.screen .bar .icon');
+  await until(() => $('#composer'), 10000, 'chat before reopening Account');
+  await click('.bar .icon');
+  await click('.drawer .foot button');
+  await until(() => $('.big'), 30000, 'Account (US storefront)');
+  const hasUpgrade = await until(() => byText('button', 'Add funds') && (byText('button', 'Upgrade plan') || byText('button', 'Change plan')), 15000, 'US storefront buttons').catch(() => false);
+  ok(!!hasUpgrade, 'Account (US storefront): shows Add funds and Upgrade/Change plan');
+  dioxus.send({us_storefront: null});
+  await sleep(200);
 
   // Sign out, then back in with the account code typed loosely (lower case, spaces for dashes).
   // The code stays in this page: never logged, never on screen in a screenshot.

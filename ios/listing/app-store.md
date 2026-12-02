@@ -99,9 +99,12 @@ available (no notice needed) is our reading, not checked.
 > it takes no email or password and shows an account code. Or use this demo account code:
 > [DEMO ACCOUNT CODE, with some balance, to be filled in by Tony].
 >
-> There are no purchases in the app. The app is a free companion to the obscurify.ai service; a
-> balance and plans are managed on the website, and the app has no link or prompt to buy there.
-> Without one, the free models are available.
+> There are no in-app purchases. The app is a free companion to the obscurify.ai service; free models
+> are available without a balance or plan. On the United States App Store storefront (checked via
+> StoreKit `SKPaymentQueue.defaultQueue.storefront.countryCode == "USA"`), the Account screen, locked
+> models and low-balance banner include links to obscurify.ai/account in Safari per Guidelines
+> 3.1.1(a) and 3.1.3(a). On all other storefronts, all external upgrade/funding links and prompts are
+> hidden (Guideline 3.1.3(f)).
 >
 > Account deletion: Account (menu ☰ → Account) → Delete account → Delete for good.
 > Reporting content: every answer has a Report button (reason, optional note).

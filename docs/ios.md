@@ -196,7 +196,7 @@ Runs: https://github.com/Obscurify-ai/obscurify-android/actions/runs/45132255600
 | Copy | Device | `UIPasteboard` (ios.rs); needs a device to see |
 | Raw, Edit, Retry, Stop, Continue | Works (Raw, Continue: same code) | Simulator: Stop ends the answer where it was, Edit puts the question back, Retry answers a failed reply (scripted at the proxy) |
 | Report on every answer | Works | Simulator: Report opens the form with reasons (not sent) |
-| Account: balance, plan, account code, API keys; no payments, no plan buying, no word about buying elsewhere | Works | Simulator: Account screen, no Add funds and no buy-elsewhere text |
+| Account: balance, plan, account code, API keys; US storefront links out to obscurify.ai/account (3.1.1(a)/3.1.3(a)), non-US storefronts hide all purchase links/prompts (3.1.3(f)) | Works | Simulator: StoreKit storefront check (`SKPaymentQueue.defaultQueue.storefront.countryCode == "USA"`), non-US fail-closed and US button visibility |
 | Delete account in the app | Works | Simulator: the new account deleted from Account, back at sign-in |
 | Sign out | Works | Simulator: signed out and back in with the account code typed loosely |
 | Long answers with the app in the background, "answer ready" notification | Works | Device: a continued processing task (iOS 26) with a Live Activity keeps it going; a signed-in answer streamed 147 s in the background and notified (above). Simulator: plain, a direct tool call and Code Mode each finish in the background, guest and signed in. Code Mode's sandbox waits in the background on a device and goes on when the app is back |
@@ -241,10 +241,11 @@ waiting for Tony's approval.
    Code off through `code::code_blocked`).
 
 Still his to approve: the listing text, the App Privacy answers and review notes in `ios/listing/`,
-and a funded demo account for review. Done here and kept unless he says otherwise: the Account
-screen on iOS doesn't say funds and plans are on the website (3.1.3(f)); iPhone only and portrait
-only; the e2e runs against production (as a guest on every push; a by-hand run makes and deletes an
-account).
+and a funded demo account for review. Done here and kept unless he says otherwise: US App Store
+storefront (`SKStorefront.countryCode == "USA"`) links to `obscurify.ai/account` for adding funds and
+upgrading plans (Guidelines 3.1.1(a)/3.1.3(a)), while non-US storefronts hide all external purchase
+links and text (3.1.3(f)); iPhone only and portrait only; the e2e runs against production (as a guest
+on every push; a by-hand run makes and deletes an account).
 
 ## Signing and TestFlight
 

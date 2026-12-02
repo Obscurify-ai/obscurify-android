@@ -167,6 +167,7 @@ note(done is not None, 'the driver finished' if done else 'the driver never fini
 # What the native side (ios.rs) said it did.
 note('sandbox: runner loaded' in log, 'Code Mode: the sandbox WKWebView loaded the runner')
 note('page: open' in log, 'Code Mode: a page opened full screen')
+note('storefront:' in log, 'StoreKit: checked App Store storefront')
 note('working: off (app state 2)' in log, 'an answer finished with the app in the background' if 'working: off (app state 2)' in log else 'no answer finished in the background')
 if inconclusive:
     print('inconclusive (the answer ended before the app left the screen): ' + ', '.join(inconclusive), flush=True)

@@ -1653,8 +1653,14 @@ pub fn ChatView() -> Element {
             if api::has_session() && !*app.low_dismissed.read() {
                 if let Some(rem) = *app.low_balance.read() {
                     div { class: "waiting low-balance",
-                        "Low balance (" {crate::usd(rem)} " left) · "
-                        a { onclick: move |_| app.screen.set(Screen::Funds), "Add funds" }
+                        "Low balance (" {crate::usd(rem)} " left)"
+                        if !PLAY {
+                            " · "
+                            a { onclick: move |_| app.screen.set(Screen::Funds), "Add funds" }
+                        } else if crate::web_upgrade_allowed() {
+                            " · "
+                            a { onclick: move |_| crate::open_url(&format!("{}/account", api::BASE)), "Add funds" }
+                        }
                         " "
                         button { class: "bare", onclick: move |_| app.low_dismissed.set(true), "✕" }
                     }
@@ -2668,7 +2674,7 @@ fn Models() -> Element {
                 if usable.is_empty() && locked.is_empty() && listed.is_empty() { p { class: "muted", style: "padding: 16px", if c == "Favorites" { "Star models to keep them here." } else { "No models" } } }
                 for (m, n, gone) in listed { ModelRow { key: "fav-{m.id}", m: m.clone(), needs: n, gone, sortable, new_chats: new_chats.as_ref() == Some(&m.id) } }
                 for m in usable { ModelRow { key: "{m.id}", m: m.clone(), needs: None } }
-                if !locked.is_empty() { h2 { class: "group", if PLAY { "Not on your plan" } else { "Upgrade to use" } } }
+                if !locked.is_empty() { h2 { class: "group", if !PLAY || crate::web_upgrade_allowed() { "Upgrade to use" } else { "Not on your plan" } } }
                 for (m, n) in locked { ModelRow { key: "{m.id}", m: m.clone(), needs: Some(n) } }
             }
         }
@@ -2690,7 +2696,7 @@ fn ModelRow(m: Model, needs: Option<&'static str>, #[props(default)] gone: bool,
         div { class, style: "padding: 10px 16px", aria_disabled: (gone || !m.available).then_some("true"), "data-fav": sortable.then(|| m.id.clone()),
             div { class: "grow", onclick: { let m = m.clone(); move |_| {
                     if let Some(plan) = needs {
-                        if PLAY { return app.say(lock_sentence(&m.name, plan)) }
+                        if PLAY && !crate::web_upgrade_allowed() { return app.say(lock_sentence(&m.name, plan)) }
                         app.say(lock_sentence(&m.name, plan));
                         app.overlay.set(Overlay::None);
                         app.screen.set(Screen::Account);
