@@ -325,25 +325,25 @@ async function account() {
   await shot('models');
   await click('.drawer .bar .icon');
 
-  // Account: non-US storefront (simulator default: no storefront) hides Add funds and Upgrade plan.
+  // Account (US storefront, real StoreKit on the US simulator): Add funds and Upgrade plan link out to obscurify.ai/account.
   await click('.bar .icon');
   await click('.drawer .foot button');
   await until(() => $('.big'), 30000, 'Account');
-  await sleep(1500);
-  ok(!byText('button', 'Add funds') && !byText('button', 'Upgrade plan') && !byText('button', 'Change plan') && !byText('p', 'Add funds'),
-    'Account: non-US storefront hides Add funds, Upgrade plan and buy-elsewhere text (3.1.3(f))');
-  await shot('account');
+  const hasUpgrade = await until(() => byText('button', 'Add funds') && (byText('button', 'Upgrade plan') || byText('button', 'Change plan')), 15000, 'US storefront buttons').catch(() => false);
+  ok(!!hasUpgrade, 'Account (US storefront): shows Add funds and Upgrade/Change plan');
 
-  // US storefront (3.1.1(a)/3.1.3(a)): Add funds and Upgrade plan link out to obscurify.ai/account.
-  dioxus.send({us_storefront: true});
+  // Non-US storefront (3.1.3(f)): hides Add funds, Upgrade plan and buy-elsewhere text; also keep the store screenshot clean globally.
+  dioxus.send({us_storefront: false});
   await sleep(200);
   await click('.screen .bar .icon');
   await until(() => $('#composer'), 10000, 'chat before reopening Account');
   await click('.bar .icon');
   await click('.drawer .foot button');
-  await until(() => $('.big'), 30000, 'Account (US storefront)');
-  const hasUpgrade = await until(() => byText('button', 'Add funds') && (byText('button', 'Upgrade plan') || byText('button', 'Change plan')), 15000, 'US storefront buttons').catch(() => false);
-  ok(!!hasUpgrade, 'Account (US storefront): shows Add funds and Upgrade/Change plan');
+  await until(() => $('.big'), 30000, 'Account (non-US storefront)');
+  await sleep(1000);
+  ok(!byText('button', 'Add funds') && !byText('button', 'Upgrade plan') && !byText('button', 'Change plan') && !byText('p', 'Add funds'),
+    'Account: non-US storefront hides Add funds, Upgrade plan and buy-elsewhere text (3.1.3(f))');
+  await shot('account');
   dioxus.send({us_storefront: null});
   await sleep(200);
 

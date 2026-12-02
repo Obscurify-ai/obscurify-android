@@ -162,9 +162,11 @@ pub fn us_storefront() -> bool {
         let code: Option<Retained<NSString>> = if sf.is_null() { None } else { msg_send![sf, countryCode] };
         code.map(|c| c.to_string())
     });
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    if !LOGGED.swap(true, Ordering::Relaxed) {
+    static LOGGED: Mutex<Option<Option<String>>> = Mutex::new(None);
+    let mut last = LOGGED.lock().unwrap();
+    if last.as_ref() != Some(&code) {
         log(&format!("storefront: {}", code.as_deref().unwrap_or("none")));
+        *last = Some(code.clone());
     }
     code.as_deref() == Some("USA")
 }
