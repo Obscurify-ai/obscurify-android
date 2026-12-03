@@ -15,11 +15,19 @@ use obscurify_tee_verify::e2ee;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
+const DEFAULT_URL: &str = "https://2f8529d5f8deaa823b88262719630eddad540043-8095.dstack-pha1-prod9.phala.network";
+const DEFAULT_COMPOSE: &str = "633b4353cf739f0744ae3618308c9cbe1c517d9da0bde1f1c2140c1446906a01";
+const DEFAULT_BOOT: &str = "5116a21bf8d014d61cfbbfa57ed567336731447d45139cde3102515ec9d38905";
+
 const PIN: Option<(&str, &str)> = match (option_env!("OBSCURIFY_SEALED_TOOLS_URL"), option_env!("OBSCURIFY_SEALED_TOOLS_COMPOSE")) {
     (Some(url), Some(compose)) => Some((url, compose)),
+    (None, None) => Some((DEFAULT_URL, DEFAULT_COMPOSE)),
     _ => None,
 };
-const BOOT_PIN: Option<&str> = option_env!("OBSCURIFY_SEALED_TOOLS_BOOT");
+const BOOT_PIN: Option<&str> = match option_env!("OBSCURIFY_SEALED_TOOLS_BOOT") {
+    Some(b) => Some(b),
+    None => Some(DEFAULT_BOOT),
+};
 
 const SERVICE: &str = "obscurify-sealed-tools";
 const REQUIRED: &[&str] = &["nonce_binding", "tdx_hardware", "gateway_code", "e2ee_key"];
@@ -96,7 +104,11 @@ async fn attest() -> Result<String, String> {
         expected_boot: boot.clone(),
         ..Default::default()
     };
-    let report = obscurify_tee_verify::verify_attestation(&text, &nonce, &options).await;
+    let att_text = text.clone();
+    let att_nonce = nonce.clone();
+    let report = tokio::spawn(async move { obscurify_tee_verify::verify_attestation(&att_text, &att_nonce, &options).await })
+        .await
+        .map_err(|_| NOT_VERIFIED.to_string())?;
     let passed = |id: &str| report.checks.iter().any(|c| c.id == id && c.status == obscurify_tee_verify::Status::Pass);
     let doc: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     let keyset = &doc["attestation"]["workload_keyset"];

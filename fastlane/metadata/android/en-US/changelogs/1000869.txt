@@ -1,0 +1,1 @@
+Encrypted chats now run code, web search, and tools. Code runs on your phone, and networked tools run inside an attested Intel TDX confidential VM verified on your device before anything is sent, so Obscurify's server never reads your queries, inputs, or results.
