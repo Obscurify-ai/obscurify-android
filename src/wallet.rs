@@ -334,13 +334,20 @@ async fn collect(w: &mut Wallet, id: &str) -> Result<(), String> {
         if let Some(batch) = w.batches.iter().find(|b| b.order_id == id).cloned() {
             let body = json!({"vouchers": batch.items.iter().map(|it| json!({"denomination_cents": it.cents, "key_id": it.key_id, "blinded_message": it.blinded})).collect::<Vec<_>>()});
             let r = api::public("POST", &format!("/vouchers/orders/{id}/sign"), Some(body)).await;
-            *w = Wallet::load();
             match r {
                 Ok(v) => {
-                    let sigs: Vec<&str> = v["blind_signatures"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).collect()).unwrap_or_default();
+                    let sigs: Vec<String> = v["blind_signatures"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                    let batch_items = batch.items.clone();
+                    let unblinded = tokio::task::spawn_blocking(move || {
+                        batch_items.into_iter().zip(sigs).map(|(it, sig)| {
+                            let res = unblind(&it, &sig);
+                            (it, res)
+                        }).collect::<Vec<_>>()
+                    }).await.map_err(|e| e.to_string())?;
+                    *w = Wallet::load();
                     let now = store::now();
-                    for (it, sig) in batch.items.iter().zip(sigs) {
-                        match unblind(it, sig) {
+                    for (it, res) in unblinded {
+                        match res {
                             Ok(code) => w.vouchers.push(Voucher { code, cents: it.cents, due: now + rand::random_range(5 * MIN..60 * MIN), invalid: false }),
                             Err(e) => eprintln!("voucher {} didn't verify: {e}", it.key_id),
                         }
@@ -353,11 +360,15 @@ async fn collect(w: &mut Wallet, id: &str) -> Result<(), String> {
                 }
                 // The keys changed before this batch was signed: blind again with the new ones.
                 Err(e) if api::status_of(&e).0 == 409 => {
+                    *w = Wallet::load();
                     w.batches.retain(|b| *b != batch);
                     w.save();
                     keys = None;
                 }
-                Err(e) => return Err(api::msg(e)),
+                Err(e) => {
+                    *w = Wallet::load();
+                    return Err(api::msg(e));
+                }
             }
             continue;
         }
@@ -370,7 +381,11 @@ async fn collect(w: &mut Wallet, id: &str) -> Result<(), String> {
             keys = Some(v["keys"].as_array().cloned().unwrap_or_default());
             continue;
         }
-        let items = blind_batch(keys.as_ref().unwrap(), available)?;
+        let k = keys.clone().unwrap();
+        let items = tokio::task::spawn_blocking(move || blind_batch(&k, available))
+            .await
+            .map_err(|e| e.to_string())??;
+        *w = Wallet::load();
         w.batches.push(Batch { order_id: id.to_string(), items });
         w.save();
     }

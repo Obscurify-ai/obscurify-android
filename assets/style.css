@@ -7,6 +7,7 @@ html, body { height: 100%; background: #000; color: var(--t); color-scheme: dark
 button, input, textarea, select { font: inherit; color: inherit; background: #000; border: 1px solid var(--l); border-radius: 8px; outline: none; }
 input:focus, textarea:focus, select:focus { border-color: var(--g); }
 button { padding: 10px 14px; cursor: pointer; }
+button, a, summary, .chip, .pick, .drawer .item, .q { touch-action: manipulation; }
 button:disabled { opacity: .4; }
 button.go { border-color: var(--g); color: var(--g); }
 button.go:active { background: var(--g); color: #000; }
@@ -27,7 +28,7 @@ a { color: var(--g); text-decoration: none; }
 .bar .title { flex: 1; min-width: 0; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
 .bar .title.model { color: var(--g); }
 .icon { font-size: 22px; line-height: 1; padding: 8px 12px; border: 0; color: var(--t); }
-.scroll { flex: 1; overflow-y: auto; padding: 16px; }
+.scroll { flex: 1; overflow-y: auto; padding: 16px; overscroll-behavior: contain; }
 .section { margin-bottom: 28px; }
 .section h2 { font-size: 13px; font-weight: 500; text-transform: uppercase; letter-spacing: .08em; color: var(--g); margin-bottom: 10px; }
 .row { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--l); }
@@ -43,8 +44,8 @@ a { color: var(--g); text-decoration: none; }
 .number { font-size: min(22px, 4.8vw); letter-spacing: .02em; white-space: nowrap; text-align: center; color: var(--g); border: 1px solid var(--g); border-radius: 8px; padding: 14px 8px; }
 
 /* chat */
-#msgs { flex: 1; overflow-y: auto; padding: 12px 14px 4px; }
-.msg { margin: 0 0 14px; max-width: 100%; overflow-wrap: anywhere; }
+#msgs { flex: 1; overflow-y: auto; padding: 12px 14px 4px; overscroll-behavior: contain; }
+.msg { margin: 0 0 14px; max-width: 100%; overflow-wrap: break-word; contain: layout style; }
 .msg.user { margin-left: 15%; padding: 10px 12px; border: 1px solid var(--l); border-radius: 12px; white-space: pre-wrap; }
 .msg.assistant { border-left: 2px solid var(--g); padding-left: 12px; }
 .msg.err { border-left: 2px solid var(--e); padding-left: 12px; }
@@ -104,7 +105,7 @@ a { color: var(--g); text-decoration: none; }
 .sheet h2 { margin: 0; }
 .row.end { justify-content: flex-end; gap: 10px; }
 .drawer { position: fixed; top: 0; bottom: 0; left: 0; width: 84%; max-width: 360px; background: #000; border-right: 1px solid var(--l); z-index: 11; display: flex; flex-direction: column; }
-.drawer .item { padding: 12px 16px; border-bottom: 1px solid var(--l); display: flex; gap: 8px; align-items: center; }
+.drawer .item { padding: 12px 16px; border-bottom: 1px solid var(--l); display: flex; gap: 8px; align-items: center; contain: layout style; }
 .drawer .item .grow { flex: 1; min-width: 0; overflow: hidden; }
 .drawer .item .item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drawer .item .snip { display: block; font-size: 12px; color: var(--m); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
@@ -133,7 +134,8 @@ a { color: var(--g); text-decoration: none; }
 
 /* model picker */
 .search { margin: 8px 12px; padding: 10px 12px; width: calc(100% - 24px); }
-.pick { padding: 12px 16px; border-bottom: 1px solid var(--l); }
+.pick { padding: 12px 16px; border-bottom: 1px solid var(--l); contain: layout style; }
+[data-sorting] > .pick { transition: transform .14s; }
 .pick.on { color: var(--g); }
 .pick .price { font-size: 12px; color: var(--m); }
 .pick .badge { margin-left: 6px; padding: 0 4px; border: 1px solid var(--g); border-radius: 3px; color: var(--g); font-size: 10px; }
@@ -141,7 +143,7 @@ a { color: var(--g); text-decoration: none; }
 .pick .new-chats { margin-left: 8px; padding: 1px 7px; border: 1px solid var(--g); border-radius: 99px; color: var(--g); font-size: 11px; white-space: nowrap; }
 .pick .handle { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin: -6px -12px -6px -6px; padding: 0; touch-action: none; }
 [data-sorting] { user-select: none; -webkit-user-select: none; }
-[data-sorting] > .pick { transition: transform .14s; }
+/* already handled above */
 [data-sorting] > .pick[data-dragging] { position: relative; z-index: 1; background: #0d1a14; outline: 1px solid var(--g); outline-offset: -1px; box-shadow: 0 4px 16px rgba(0,0,0,.6); opacity: 1; transition: none; }
 [data-dragging] button { background: none; }
 [data-dragging] .handle { color: var(--g); }

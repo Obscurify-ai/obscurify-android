@@ -12,20 +12,24 @@ pub const PACKAGE: &str = match option_env!("APP_ID") {
 };
 
 pub fn dir() -> PathBuf {
-    let d = if cfg!(target_os = "android") {
-        // Context.getFilesDir(). Each profile (GrapheneOS users, Private Space, work profile) has its
-        // own /data/user/<id>, and the id is the app's uid / 100000. Android makes the dir only when Java asks.
-        use std::os::unix::fs::MetadataExt;
-        let user = std::fs::metadata("/proc/self").map(|m| m.uid() / 100_000).unwrap_or(0);
-        PathBuf::from(format!("/data/user/{user}/{PACKAGE}/files"))
-    } else if cfg!(target_os = "ios") {
-        // The app's own container (iOS sets HOME to it); Application Support is never shown in Files.
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support")
-    } else {
-        PathBuf::from(std::env::var("OBSCURIFY_DATA").unwrap_or_else(|_| "data".into()))
-    };
-    let _ = std::fs::create_dir_all(&d);
-    d
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = if cfg!(target_os = "android") {
+            // Context.getFilesDir(). Each profile (GrapheneOS users, Private Space, work profile) has its
+            // own /data/user/<id>, and the id is the app's uid / 100000. Android makes the dir only when Java asks.
+            use std::os::unix::fs::MetadataExt;
+            let user = std::fs::metadata("/proc/self").map(|m| m.uid() / 100_000).unwrap_or(0);
+            PathBuf::from(format!("/data/user/{user}/{PACKAGE}/files"))
+        } else if cfg!(target_os = "ios") {
+            // The app's own container (iOS sets HOME to it); Application Support is never shown in Files.
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support")
+        } else {
+            PathBuf::from(std::env::var("OBSCURIFY_DATA").unwrap_or_else(|_| "data".into()))
+        };
+        let _ = std::fs::create_dir_all(&d);
+        d
+    })
+    .clone()
 }
 
 pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {

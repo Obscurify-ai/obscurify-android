@@ -160,6 +160,7 @@ class MainActivity : WryActivity() {
 
     override fun onWebViewCreate(webView: WebView) {
         web = webView
+        webView.setBackgroundColor(Color.BLACK)
         webView.addJavascriptInterface(object {
             // https links, and bitcoin:/lightning:/monero: payment URIs for a wallet app.
             @JavascriptInterface fun open(url: String) {

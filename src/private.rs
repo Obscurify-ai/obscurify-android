@@ -116,9 +116,7 @@ pub fn forget() {
 /// Saved after every call (atomically: it holds money). A crash between saves loses nothing either:
 /// `Manager::start` brings back whatever it missed.
 fn save(m: &Manager) {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&m.state()) {
-        store::save(STATE_FILE, &v);
-    }
+    store::save_bytes(STATE_FILE, m.state().as_bytes());
 }
 
 pub(crate) fn seed() -> Option<[u8; 32]> {

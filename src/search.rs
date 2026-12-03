@@ -39,6 +39,8 @@ pub struct DocMsg {
     pub text: String,
     #[serde(default)]
     pub at: i64,
+    #[serde(skip)]
+    pub text_lower: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -47,6 +49,21 @@ pub struct Doc {
     pub title: String,
     pub updated: i64,
     pub messages: Vec<DocMsg>,
+    #[serde(skip)]
+    pub title_lower: String,
+}
+
+impl Doc {
+    pub fn prepare(&mut self) {
+        if self.title_lower.is_empty() && !self.title.is_empty() {
+            self.title_lower = self.title.to_lowercase();
+        }
+        for m in &mut self.messages {
+            if m.text_lower.is_empty() && !m.text.is_empty() {
+                m.text_lower = m.text.to_lowercase();
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -109,6 +126,33 @@ impl VecStore {
             *dst = (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
         }
         self.entries.insert((id, seq, part), (hash, q));
+    }
+
+    /// Fast check for whether any piece in `docs` is missing from the store.
+    pub fn has_missing(&self, docs: &[Doc]) -> bool {
+        for d in docs {
+            if self.piece_needed(&d.id, -1, 0, &d.title) {
+                return true;
+            }
+            for m in &d.messages {
+                for (p, chunk) in char_chunks(&m.text, CHUNK_CHARS).into_iter().enumerate() {
+                    if self.piece_needed(&d.id, m.idx as i32, p as u32, &chunk) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn piece_needed(&self, id: &str, seq: i32, part: u32, raw: &str) -> bool {
+        let t = raw.trim();
+        if t.chars().count() < 3 {
+            return false;
+        }
+        let h = fnv1a(t.as_bytes());
+        let key = (id.to_string(), seq, part);
+        !self.entries.get(&key).is_some_and(|(old, _)| *old == h)
     }
 
     /// Pieces in `docs` missing from the store or whose text changed, shortest first.
@@ -320,7 +364,13 @@ fn keyword_rank(q: &str, docs: &[Doc], now_ms: i64) -> Vec<KwHit> {
     for (di, d) in docs.iter().enumerate() {
         let mut hits = Vec::new();
         for (mi, m) in d.messages.iter().enumerate() {
-            let l = m.text.to_lowercase();
+            let tmp_l;
+            let l: &str = if m.text_lower.is_empty() && !m.text.is_empty() {
+                tmp_l = m.text.to_lowercase();
+                &tmp_l
+            } else {
+                &m.text_lower
+            };
             total_msgs += 1;
             total_len += l.len();
             let mut any = false;
@@ -330,7 +380,7 @@ fn keyword_rank(q: &str, docs: &[Doc], now_ms: i64) -> Vec<KwHit> {
                     if !l.contains(t.as_str()) {
                         return 0;
                     }
-                    let c = count_prefix(&l, t);
+                    let c = count_prefix(l, t);
                     if c > 0 {
                         any = true;
                     }
@@ -346,8 +396,14 @@ fn keyword_rank(q: &str, docs: &[Doc], now_ms: i64) -> Vec<KwHit> {
                 hits.push((mi, l.len(), tf));
             }
         }
-        let tl = d.title.to_lowercase();
-        let ttf: Vec<usize> = ts.iter().map(|t| count_prefix(&tl, t)).collect();
+        let tmp_tl;
+        let tl: &str = if d.title_lower.is_empty() && !d.title.is_empty() {
+            tmp_tl = d.title.to_lowercase();
+            &tmp_tl
+        } else {
+            &d.title_lower
+        };
+        let ttf: Vec<usize> = ts.iter().map(|t| count_prefix(tl, t)).collect();
         if !hits.is_empty() || ttf.iter().any(|&c| c > 0) {
             per.push((di, hits, ttf));
         }
@@ -1139,16 +1195,18 @@ mod tests {
                 id: "old-exact".into(),
                 title: "Monero wallet sync".into(),
                 updated: now - 20 * 86_400_000,
-                messages: vec![DocMsg { idx: 0, you: true, text: "My monero wallet keeps flickering on startup".into(), at: now - 20 * 86_400_000 }],
+                messages: vec![DocMsg { idx: 0, you: true, text: "My monero wallet keeps flickering on startup".into(), at: now - 20 * 86_400_000, ..Default::default() }],
+                ..Default::default()
             },
             Doc {
                 id: "recent-msg".into(),
                 title: "Desktop bug".into(),
                 updated: now - 60_000,
                 messages: vec![
-                    DocMsg { idx: 0, you: true, text: "Hello there".into(), at: now - 120_000 },
-                    DocMsg { idx: 1, you: false, text: "The flickering screen happens when wallet syncs.".into(), at: now - 60_000 },
+                    DocMsg { idx: 0, you: true, text: "Hello there".into(), at: now - 120_000, ..Default::default() },
+                    DocMsg { idx: 1, you: false, text: "The flickering screen happens when wallet syncs.".into(), at: now - 60_000, ..Default::default() },
                 ],
+                ..Default::default()
             },
         ];
         // Word-prefix "flick" matches "flickering"; title weight puts "Monero wallet sync" first for "wallet flick".
@@ -1203,13 +1261,15 @@ mod tests {
                 id: "cooking".into(),
                 title: "Sourdough bread recipe".into(),
                 updated: now,
-                messages: vec![DocMsg { idx: 0, you: false, text: "Bake the loaf at 450F in a Dutch oven with steam for twenty minutes.".into(), at: now }],
+                messages: vec![DocMsg { idx: 0, you: false, text: "Bake the loaf at 450F in a Dutch oven with steam for twenty minutes.".into(), at: now, ..Default::default() }],
+                ..Default::default()
             },
             Doc {
                 id: "crypto".into(),
                 title: "Topping up with Monero".into(),
                 updated: now - 3_600_000,
-                messages: vec![DocMsg { idx: 0, you: false, text: "Send Monero to the subaddress to fund your private voucher balance anonymously.".into(), at: now - 3_600_000 }],
+                messages: vec![DocMsg { idx: 0, you: false, text: "Send Monero to the subaddress to fund your private voucher balance anonymously.".into(), at: now - 3_600_000, ..Default::default() }],
+                ..Default::default()
             },
         ];
         let mut store = VecStore::new();

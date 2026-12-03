@@ -507,6 +507,15 @@ fn verifier_options() -> obscurify_tee_verify::Options {
 /// Starts an end-to-end encrypted chat completion: the TEE gateway's attestation is fetched with a
 /// fresh nonce and checked on the phone, then every message is encrypted to the key it vouches for
 /// and sent whole (never as a held thread). Nothing is sent when that fails ("Not encrypted: ...").
+async fn verify_att(att: &str, nonce: &str) -> Result<obscurify_tee_verify::AttestationReport, String> {
+    let att = att.to_string();
+    let nonce = nonce.to_string();
+    let opts = verifier_options();
+    tokio::spawn(async move { obscurify_tee_verify::verify_attestation(&att, &nonce, &opts).await })
+        .await
+        .map_err(|_| "Not encrypted: attestation check failed.".to_string())
+}
+
 /// The stream decrypts each event as it reads it.
 pub async fn chat_encrypted(body: &Value) -> Result<ReplyStream, String> {
     consent()?;
@@ -519,7 +528,7 @@ pub async fn chat_encrypted(body: &Value) -> Result<ReplyStream, String> {
         Ok((status, _)) => return Err(format!("Not encrypted: the enclave's attestation couldn't be fetched (error {status}), so nothing was sent.")),
         Err(_) => return Err(OFFLINE.into()),
     };
-    let attested = obscurify_tee_verify::verify_attestation(&attestation, &nonce, &verifier_options()).await;
+    let attested = verify_att(&attestation, &nonce).await?;
     let Some(key) = attested.e2ee_public_key.clone().filter(|_| attested.verified) else {
         return Err("Not encrypted: the enclave's attestation didn't verify, so nothing was sent.".into());
     };
@@ -1081,7 +1090,7 @@ pub async fn title_encrypted(body: &Value) -> Result<String, String> {
     let (200, attestation) = web_get(&path, &route, 60).await.map_err(|_| OFFLINE.to_string())? else {
         return Err("attestation failed".into());
     };
-    let attested = obscurify_tee_verify::verify_attestation(&attestation, &nonce, &verifier_options()).await;
+    let attested = verify_att(&attestation, &nonce).await.map_err(|_| "attestation failed".to_string())?;
     let Some(key) = attested.e2ee_public_key.clone().filter(|_| attested.verified) else {
         return Err("attestation did not verify".into());
     };

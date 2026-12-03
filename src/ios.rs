@@ -156,19 +156,17 @@ pub fn us_storefront() -> bool {
     if let Some(v) = E2E_US_STOREFRONT.load(Ordering::Relaxed).checked_sub(1) {
         return v != 0;
     }
-    let code: Option<String> = objc2::rc::autoreleasepool(|_| unsafe {
-        let queue: *mut AnyObject = msg_send![class!(SKPaymentQueue), defaultQueue];
-        let sf: *mut AnyObject = if queue.is_null() { std::ptr::null_mut() } else { msg_send![queue, storefront] };
-        let code: Option<Retained<NSString>> = if sf.is_null() { None } else { msg_send![sf, countryCode] };
-        code.map(|c| c.to_string())
-    });
-    static LOGGED: Mutex<Option<Option<String>>> = Mutex::new(None);
-    let mut last = LOGGED.lock().unwrap();
-    if last.as_ref() != Some(&code) {
+    static US: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let code: Option<String> = objc2::rc::autoreleasepool(|_| unsafe {
+            let queue: *mut AnyObject = msg_send![class!(SKPaymentQueue), defaultQueue];
+            let sf: *mut AnyObject = if queue.is_null() { std::ptr::null_mut() } else { msg_send![queue, storefront] };
+            let code: Option<Retained<NSString>> = if sf.is_null() { None } else { msg_send![sf, countryCode] };
+            code.map(|c| c.to_string())
+        });
         log(&format!("storefront: {}", code.as_deref().unwrap_or("none")));
-        *last = Some(code.clone());
-    }
-    code.as_deref() == Some("USA")
+        code.as_deref() == Some("USA")
+    })
 }
 
 pub fn copy(text: &str) {
@@ -181,16 +179,15 @@ pub fn copy(text: &str) {
 /// Keeps a file out of iCloud and computer backups (`isExcludedFromBackup`). Set again after every
 /// save: a save writes a new file and renames it over the old one.
 pub fn exclude_from_backup(path: &std::path::Path) {
-    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let yes = NSNumber::numberWithBool(true);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     match unsafe { url.setResourceValue_forKey_error(Some(yes.as_ref()), NSURLIsExcludedFromBackupKey) } {
         Ok(()) => {
             // Once per file and launch, read back, so a run shows it took.
-            let mut said = SAID.lock().unwrap();
-            if !said.contains(&name) {
-                said.push(name.clone());
+            let mut said = SAID.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new())).lock().unwrap();
+            if said.insert(name.clone()) {
                 let mut v: Option<Retained<AnyObject>> = None;
                 let _ = unsafe { url.getResourceValue_forKey_error(&mut v, NSURLIsExcludedFromBackupKey) };
                 let on = v.and_then(|v| v.downcast::<NSNumber>().ok()).is_some_and(|n| n.boolValue());

@@ -80,7 +80,7 @@ if (window.visualViewport) {
     document.documentElement.style.height = vv.height + 'px';
     if (window.scrollY || vv.offsetTop) window.scrollTo(0, 0);
   };
-  vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); window.addEventListener('scroll', fit);
+  vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit, {passive: true}); window.addEventListener('scroll', fit, {passive: true});
 }
 "# } else { "" };
 
@@ -102,6 +102,7 @@ window.addEventListener('contextmenu', e => { if (!e.target.closest('[data-ctx]'
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id !== 'composer') return;
+  if (!t.value.includes('\n') && !t.style.height && (t.value.length < 28 || t.scrollHeight <= t.clientHeight)) return;
   t.style.height = 'auto'; t.style.height = t.scrollHeight + 'px';
 });
 document.addEventListener('visibilitychange', () => dioxus.send({visible: !document.hidden}));
@@ -209,28 +210,35 @@ document.addEventListener('keydown', e => {
   ids.splice(to, 0, ids.splice(from, 1)[0]);
   dioxus.send({favorites: ids});
 });
-setInterval(() => {
+const wireMsgs = () => {
   const el = document.getElementById('msgs');
   if (!el || el.dataset.watch) return;
   el.dataset.watch = 1; el.dataset.pin = 1;
-  el.addEventListener('scroll', () => { el.dataset.pin = el.scrollHeight - el.scrollTop - el.clientHeight < 80 ? 1 : 0; });
   // Follow the answer while it streams; scrolled up, it stays put and "New messages below"
   // (bottom right, above the composer) jumps back and follows again, as on the web.
-  const jump = document.createElement('button');
-  jump.id = 'follow'; jump.className = 'follow'; jump.hidden = true;
-  jump.textContent = 'New messages below \u2193';
-  jump.addEventListener('click', () => { el.dataset.pin = 1; el.scrollTop = el.scrollHeight; jump.hidden = true; });
-  document.body.appendChild(jump);
+  let jump = document.getElementById('follow');
+  if (!jump) {
+    jump = document.createElement('button');
+    jump.id = 'follow'; jump.className = 'follow'; jump.hidden = true;
+    jump.textContent = 'New messages below \u2193';
+    document.body.appendChild(jump);
+  }
+  jump.onclick = () => { el.dataset.pin = 1; el.scrollTop = el.scrollHeight; jump.hidden = true; };
   const place = () => { const c = document.querySelector('.composer'); jump.style.bottom = ((c ? c.offsetHeight : 64) + 12) + 'px'; };
-  el.addEventListener('scroll', () => { if (el.dataset.pin == 1) jump.hidden = true; });
+  el.addEventListener('scroll', () => {
+    const pin = el.scrollHeight - el.scrollTop - el.clientHeight < 80 ? 1 : 0;
+    el.dataset.pin = pin;
+    if (pin) jump.hidden = true;
+  }, {passive: true});
   new MutationObserver(() => {
     if (el.dataset.pin == 1) { el.scrollTop = el.scrollHeight; jump.hidden = true; }
     else if (document.body.dataset.working == 1 && el.scrollHeight - el.scrollTop - el.clientHeight > 80) { place(); jump.hidden = false; }
   }).observe(el, {childList: true, subtree: true, characterData: true});
   el.scrollTop = el.scrollHeight;
-}, 100);
+};
 // Math: a reply's TeX comes as span.math-tex (chat.rs md) and KaTeX typesets it, as on the web. The
 // app sends KaTeX (load_katex) the first time a reply has math.
+const katexCache = new Map();
 window.obsTypeset = () => {
   if (!window.katex) return;
   document.querySelectorAll('span.math-tex:not([data-typeset])').forEach(el => {
@@ -238,9 +246,37 @@ window.obsTypeset = () => {
     const display = el.classList.contains('math-display');
     // A wide formula scrolls on its own instead of widening the reply.
     if (display) Object.assign(el.style, {display: 'block', overflowX: 'auto', overflowY: 'hidden'});
-    try { katex.render(el.textContent, el, {displayMode: display, throwOnError: false, trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 50}); } catch (_) {}
+    const tex = el.textContent;
+    const key = (display ? '1:' : '0:') + tex;
+    let html = katexCache.get(key);
+    if (html === undefined) {
+      try { html = katex.renderToString(tex, {displayMode: display, throwOnError: false, trust: false, strict: 'ignore', maxExpand: 1000, maxSize: 50}); } catch (_) { return; }
+      if (katexCache.size >= 500) katexCache.delete(katexCache.keys().next().value);
+      katexCache.set(key, html);
+    }
+    el.innerHTML = html;
   });
 };
+let cipherTimer = null;
+const tickCipher = () => {
+  const el = document.querySelector('.cipher-tail');
+  if (!el || document.hidden) {
+    if (!el && cipherTimer) { clearInterval(cipherTimer); cipherTimer = null; }
+    return;
+  }
+  const g = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+  el.textContent = `${g()} ${g()} ${g()} `;
+};
+const syncCipherTail = () => {
+  const el = document.querySelector('.cipher-tail');
+  if (!el) {
+    if (cipherTimer) { clearInterval(cipherTimer); cipherTimer = null; }
+    return;
+  }
+  if (!el.textContent) tickCipher();
+  if (!cipherTimer) cipherTimer = setInterval(tickCipher, 110);
+};
+document.addEventListener('visibilitychange', syncCipherTail);
 window.obsJump = (idx, find) => {
   let tries = 0;
   const step = () => {
@@ -260,11 +296,15 @@ window.obsJump = (idx, find) => {
   setTimeout(step, 30);
 };
 let mathAsked = false;
-new MutationObserver(() => {
+const syncDom = () => {
+  wireMsgs();
+  syncCipherTail();
   if (!document.querySelector('span.math-tex:not([data-typeset])')) return;
   if (window.katex) obsTypeset();
   else if (!mathAsked) { mathAsked = true; dioxus.send({katex: true}); }
-}).observe(document.body, {childList: true, subtree: true});
+};
+new MutationObserver(syncDom).observe(document.body, {childList: true, subtree: true});
+syncDom();
 await new Promise(() => {});
 "#;
 
@@ -355,7 +395,7 @@ impl Default for Settings {
 }
 
 #[derive(Clone, PartialEq, Default)]
-struct Model { id: String, name: String, prompt: f64, completion: f64, tools: bool, context: u64, categories: Vec<String>, e2ee: bool, created: i64, images: bool, available: bool }
+struct Model { id: String, name: String, prompt: f64, completion: f64, tools: bool, context: u64, categories: Vec<String>, e2ee: bool, created: i64, images: bool, available: bool, search_lower: String, provider_name: String }
 
 /// What the account's plan lets it chat with, from `/account_tier`.
 #[derive(Clone, Copy, PartialEq)]
@@ -593,7 +633,7 @@ impl App {
 }
 
 fn main() {
-    store::exclude_secrets_from_backup();
+    std::thread::spawn(store::exclude_secrets_from_backup);
     // "Always connect through Tor": Tor starts before anything can make a request.
     if tor::always() {
         tor::start()
@@ -629,14 +669,16 @@ fn read_doc(app: App, name: String, b64: String) {
 
 #[component]
 fn Root() -> Element {
-    store::remove("account.json"); // 0.2.0 kept the number; the app only keeps the session now
     // Private sessions: close idle ones and keep the wallet topped up while the app runs.
-    use_hook(|| bg(async {
-        loop {
-            private::tick().await;
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        }
-    }));
+    use_hook(|| {
+        store::remove("account.json"); // 0.2.0 kept the number; the app only keeps the session now
+        bg(async {
+            loop {
+                private::tick().await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    });
     let app = use_context_provider(|| {
         let convs: Vec<Meta> = store::load("chats.json");
         let mut settings: Settings = store::load("settings.json");
@@ -692,23 +734,31 @@ fn Root() -> Element {
         }
         if let Ok(v) = api::public("GET", "/models", None).await {
             // Decision models answer typed questions through the API; they can't chat.
-            let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| Model {
-                id: m["id"].as_str().unwrap_or("").into(),
-                name: m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into(),
-                prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
-                completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
-                tools: m["tools"].as_bool().unwrap_or(true),
-                // Takes images; a server from before the field says nothing: assume it does.
-                images: m["images"].as_bool().unwrap_or(true),
-                // Can answer right now; the picker greys out one that can't.
-                available: m["available"].as_bool().unwrap_or(true),
-                context: m["context_length"].as_u64().unwrap_or(0),
-                // Specialist use cases (Writing, Security, ...) the server tags models with.
-                categories: m["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect(),
-                // Takes end-to-end encrypted requests (Encrypted).
-                e2ee: m["e2ee"] == true,
-                // When it was first listed; the picker shows the newest first.
-                created: m["created"].as_i64().unwrap_or(0),
+            let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
+                let id: String = m["id"].as_str().unwrap_or("").into();
+                let name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
+                let search_lower = format!("{name}\n{id}").to_lowercase();
+                let provider_name = chat::provider_of(&name, &id);
+                Model {
+                    id,
+                    name,
+                    prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
+                    completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
+                    tools: m["tools"].as_bool().unwrap_or(true),
+                    // Takes images; a server from before the field says nothing: assume it does.
+                    images: m["images"].as_bool().unwrap_or(true),
+                    // Can answer right now; the picker greys out one that can't.
+                    available: m["available"].as_bool().unwrap_or(true),
+                    context: m["context_length"].as_u64().unwrap_or(0),
+                    // Specialist use cases (Writing, Security, ...) the server tags models with.
+                    categories: m["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect(),
+                    // Takes end-to-end encrypted requests (Encrypted).
+                    e2ee: m["e2ee"] == true,
+                    // When it was first listed; the picker shows the newest first.
+                    created: m["created"].as_i64().unwrap_or(0),
+                    search_lower,
+                    provider_name,
+                }
             }).collect();
             models.sort_by_key(|m| (std::cmp::Reverse(m.created), m.name.to_lowercase()));
             models.retain(|m| chat::offered(m, &[]));

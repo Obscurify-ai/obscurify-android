@@ -68,7 +68,22 @@ pub struct Config {
 }
 
 pub async fn load(mut app: App) {
-    let Ok(v) = api::get("/code_mode").await else { return };
+    type CodeCache = Option<(Option<String>, std::time::Instant, Value)>;
+    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<CodeCache>> =
+        std::sync::OnceLock::new();
+    let sess = std::fs::read_to_string(crate::store::dir().join("session.json")).ok();
+    let mut guard = CACHE.get_or_init(|| tokio::sync::Mutex::new(None)).lock().await;
+    let v = if let Some((cs, at, cv)) = guard.as_ref()
+        && *cs == sess
+        && at.elapsed() < std::time::Duration::from_secs(3)
+    {
+        cv.clone()
+    } else {
+        let Ok(v) = api::get("/code_mode").await else { return };
+        *guard = Some((sess, std::time::Instant::now(), v.clone()));
+        v
+    };
+    drop(guard);
     let enabled = v["enabled"] == true && v["system_prompt"].is_string();
     let origin = v["sandbox_origin"].as_str().unwrap_or("self");
     app.code.set(Config {

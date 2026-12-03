@@ -1,6 +1,6 @@
 [package]
 name = "obscurify"
-version = "0.8.67"
+version = "0.8.68"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Obscurify for Android: private AI chat, paid for with unlinkable vouchers"
@@ -8,7 +8,7 @@ repository = "https://github.com/Obscurify-ai/obscurify-android"
 
 # Android versionCode: 1000000 + major*10000 + minor*100 + patch. Bump it with the version.
 [package.metadata.android]
-version-code = 1000867
+version-code = 1000868
 
 [features]
 # The Google Play build (`./build.sh play`): its own app, ai.obscurify.play, with no payments in the
@@ -34,13 +34,13 @@ base64 = "0.22"
 serde = { version = "1.0.229", features = ["derive"] }
 rand = "0.10"
 futures-channel = "0.3"
-tokio = { version = "1", features = ["time", "sync", "macros"] }
+tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
 pdf-extract = "0.12"
 calamine = "0.38"
 quick-xml = "0.42"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Checks TEE replies on the phone (Verify). Path until the repo is published.
-obscurify-tee-verify = { git = "https://github.com/Obscurify-ai/tee-verify", rev = "e2a87ede406dbc78e24d069d6c66cbd804c00f55" }
+obscurify-tee-verify = { git = "https://github.com/Obscurify-ai/tee-verify", rev = "0ea8f60b760de36027ba0208f777cf1aa5de26a9" }
 bytes = "1"
 # Private sessions: blind-voucher wallet derived from the account number.
 unlinkable-inference = "0.3.0"
@@ -70,6 +70,6 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationRequest", "UNNotificationContent", "UNNotificationTrigger", "UNNotificationSound", "UNNotificationSettings"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 strip = true
 lto = true

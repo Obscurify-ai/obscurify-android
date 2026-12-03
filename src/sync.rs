@@ -31,7 +31,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const STATE: &str = "sync-state.json";
 const OFF: &str = "sync-off.json";
@@ -76,7 +77,7 @@ struct Prefs {
     last: Value,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct State {
     owner: String,
     /// The store's random epoch (`None` until first contact): another one means it was deleted.
@@ -97,12 +98,63 @@ struct State {
     prefs: Option<Prefs>,
 }
 
+static STATE_CACHE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
+static SYNC_BATCH: AtomicUsize = AtomicUsize::new(0);
+static STATE_DIRTY: AtomicBool = AtomicBool::new(false);
+static CHATS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn state_slot() -> &'static Mutex<Option<State>> {
+    STATE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+struct BatchGuard(App);
+impl BatchGuard {
+    fn enter(app: App) -> Self {
+        SYNC_BATCH.fetch_add(1, Ordering::Relaxed);
+        Self(app)
+    }
+}
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        if SYNC_BATCH.fetch_sub(1, Ordering::Relaxed) == 1 {
+            flush_batch(self.0);
+        }
+    }
+}
+
+fn flush_batch(mut app: App) {
+    if STATE_DIRTY.swap(false, Ordering::Relaxed) {
+        let g = state_slot().lock().unwrap();
+        if let Some(ref s) = *g {
+            store::save(STATE, s);
+        }
+    }
+    if CHATS_DIRTY.swap(false, Ordering::Relaxed) {
+        let mut list = app.convs.write();
+        list.sort_by_key(|m| std::cmp::Reverse(m.updated));
+        store::save("chats.json", &*list);
+    }
+}
+
 /// Load, change and save in one go (no await in between, so no other task sees it half done).
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    let mut s: State = store::load(STATE);
-    let r = f(&mut s);
-    store::save(STATE, &s);
-    r
+    let snapshot = {
+        let mut g = state_slot().lock().unwrap();
+        let s = g.get_or_insert_with(|| store::load(STATE));
+        let r = f(s);
+        let save_now = if SYNC_BATCH.load(Ordering::Relaxed) > 0 {
+            STATE_DIRTY.store(true, Ordering::Relaxed);
+            None
+        } else {
+            STATE_DIRTY.store(false, Ordering::Relaxed);
+            Some(s.clone())
+        };
+        (r, save_now)
+    };
+    if let Some(s) = snapshot.1 {
+        store::save(STATE, &s);
+    }
+    snapshot.0
 }
 
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -139,6 +191,7 @@ pub fn full() -> bool { FULL.load(Ordering::Relaxed) }
 
 // ---- keys and records (FORMAT) ------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Keys {
     token: String,
     aes: Aes256Gcm,
@@ -558,7 +611,11 @@ fn write(mut app: App, v: &Value) {
         list.retain(|m| m.id != conv.id);
         list.push(Meta { id: conv.id.clone(), title: conv.title.clone(), updated });
         list.sort_by_key(|m| std::cmp::Reverse(m.updated));
-        store::save("chats.json", &*list);
+        if SYNC_BATCH.load(Ordering::Relaxed) > 0 {
+            CHATS_DIRTY.store(true, Ordering::Relaxed);
+        } else {
+            store::save("chats.json", &*list);
+        }
     }
     if app.conv.peek().id == conv.id && app.live.peek().is_none() && *app.conv.peek() != conv {
         crate::chat::restore_conv_model(app, &conv);
@@ -571,7 +628,11 @@ fn remove(mut app: App, id: &str) {
     crate::chat::search_remove(id, app);
     let mut list = app.convs.write();
     list.retain(|m| m.id != id);
-    store::save("chats.json", &*list);
+    if SYNC_BATCH.load(Ordering::Relaxed) > 0 {
+        CHATS_DIRTY.store(true, Ordering::Relaxed);
+    } else {
+        store::save("chats.json", &*list);
+    }
     if app.conv.peek().id == id && app.live.peek().is_none() {
         app.conv.set(Conv::new());
     }
@@ -616,7 +677,14 @@ fn favorites(app: &App) -> Value { json!(app.settings.peek().favorites) }
 /// overwritten when the answer is saved, so it comes again next round.
 async fn apply(mut app: App, k: &Keys, id: &str, rev: i64, data: &str) -> bool {
     let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(data) else { return true };
-    let Some(env) = unseal(k, id, &blob) else { eprintln!("sync: a record could not be read"); return true };
+    let env_opt = if blob.len() > 4096 {
+        let k2 = k.clone();
+        let id2 = id.to_string();
+        tokio::task::spawn_blocking(move || unseal(&k2, &id2, &blob)).await.ok().flatten()
+    } else {
+        unseal(k, id, &blob)
+    };
+    let Some(env) = env_opt else { eprintln!("sync: a record could not be read"); return true };
     match env["k"].as_str() {
         Some("att") => {
             let Some(h) = env["h"].as_str().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else { return true };
@@ -729,10 +797,12 @@ async fn pull(app: App, k: &Keys) -> bool {
         for r in v["records"].as_array().into_iter().flatten() {
             let (Some(id), Some(rev), Some(data)) = (r["id"].as_str(), r["rev"].as_i64(), r["data"].as_str()) else { continue };
             if !apply(app, k, id, rev, data).await {
+                flush_batch(app);
                 return true;
             }
             with_state(|s| s.after = rev);
         }
+        flush_batch(app);
         if v["more"] != true {
             break;
         }
@@ -769,7 +839,12 @@ async fn push_conv(app: App, k: &Keys, id: &str) -> Pushed {
         }
     };
     let rid = record_id(k, &format!("conv:{id}"));
-    let blob = seal(k, &rid, &env);
+    let k2 = k.clone();
+    let rid2 = rid.clone();
+    let env2 = env.clone();
+    let Ok(blob) = tokio::task::spawn_blocking(move || seal(&k2, &rid2, &env2)).await else {
+        return Pushed::Failed;
+    };
     if blob.len() > MAX_RECORD {
         with_state(|s| if let Some(r) = s.convs.get_mut(id) { r.dirty = false; r.too_big = true });
         return Pushed::Done;
@@ -842,19 +917,24 @@ async fn push_prefs(app: App, k: &Keys) {
 
 /// Forgets the synced copy, but not which account this phone's chats were made under.
 fn clear() {
-    let s: State = store::load(STATE);
-    for h in s.atts.keys() {
-        store::remove(&att_file(h));
+    let atts: Vec<String> = with_state(|s| s.atts.keys().cloned().collect());
+    for h in atts {
+        store::remove(&att_file(&h));
     }
     // Each chat's title, folder etc. as last synced stay: on joining again, a rename made
     // elsewhere meanwhile isn't undone by this phone's older title (merge() sees no change here).
     // (Only for chats still here: a wiped or deleted chat leaves nothing of itself behind.)
     let here: BTreeSet<String> = store::load::<Vec<Meta>>("chats.json").into_iter().map(|m| m.id).collect();
-    let convs = s.convs.into_iter()
-        .filter(|(id, r)| !r.deleted && here.contains(id))
-        .map(|(id, r)| (id, Rec { base: r.base, ..Default::default() }))
-        .collect();
-    store::save(STATE, &State { owner: s.owner, foreign: s.foreign, convs, ..Default::default() });
+    with_state(|s| {
+        let convs = std::mem::take(&mut s.convs)
+            .into_iter()
+            .filter(|(id, r)| !r.deleted && here.contains(id))
+            .map(|(id, r)| (id, Rec { base: r.base, ..Default::default() }))
+            .collect();
+        let owner = std::mem::take(&mut s.owner);
+        let foreign = std::mem::take(&mut s.foreign);
+        *s = State { owner, foreign, convs, ..Default::default() };
+    });
 }
 
 /// The synced copy is gone (turned off on another device): stop here too, keep the chats.
@@ -977,6 +1057,7 @@ async fn run(app: App) {
         return;
     }
     let Some(k) = keys() else { return };
+    let _batch = BatchGuard::enter(app);
     let ids: Vec<String> = app.convs.peek().iter().map(|m| m.id.clone()).collect();
     with_state(|s| if s.owner != k.owner {
         // Signed in to another account while chats from the last one are still here (its

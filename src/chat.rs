@@ -274,32 +274,67 @@ fn conv_to_doc(c: &Conv, updated: i64) -> crate::search::Doc {
         if text.is_empty() {
             continue;
         }
-        messages.push(crate::search::DocMsg { idx, you: m.role == "user", text, at: updated });
+        messages.push(crate::search::DocMsg { idx, you: m.role == "user", text, at: updated, ..Default::default() });
     }
-    crate::search::Doc { id: c.id.clone(), title: c.title.clone(), updated, messages }
+    let mut doc = crate::search::Doc { id: c.id.clone(), title: c.title.clone(), updated, messages, ..Default::default() };
+    doc.prepare();
+    doc
 }
 
-fn ensure_search_loaded(convs: &[Meta]) {
-    let mut g = search_cache().lock().unwrap();
-    if g.loaded {
+static SEARCH_WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BACKFILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn warm_search_async(app: App) {
+    if search_cache().lock().unwrap().loaded
+        || SEARCH_WARMING.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
         return;
     }
-    g.loaded = true;
-    if let Some(bytes) = store::load_bytes(VECTORS_FILE) {
-        g.vecs = crate::search::VecStore::from_bytes(&bytes);
-    }
-    let mut docs = Vec::with_capacity(convs.len());
-    for m in convs {
-        let c: Conv = store::load(&format!("chat-{}.json", m.id));
-        if !c.id.is_empty() {
-            docs.push(conv_to_doc(&c, m.updated));
+    let convs = app.convs.peek().clone();
+    bg(async move {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { SEARCH_WARMING.store(false, std::sync::atomic::Ordering::SeqCst); }
         }
-    }
-    let keep: std::collections::HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
-    if g.vecs.retain_ids(&keep) {
-        store::save_bytes(VECTORS_FILE, &g.vecs.to_bytes());
-    }
-    g.docs = docs;
+        let _reset = Reset;
+        let Ok((mut vecs, docs)) = tokio::task::spawn_blocking(move || {
+            let vecs = store::load_bytes(VECTORS_FILE)
+                .map(|b| crate::search::VecStore::from_bytes(&b))
+                .unwrap_or_default();
+            let mut docs = Vec::with_capacity(convs.len());
+            for m in &convs {
+                let c: Conv = store::load(&format!("chat-{}.json", m.id));
+                if !c.id.is_empty() {
+                    docs.push(conv_to_doc(&c, m.updated));
+                }
+            }
+            (vecs, docs)
+        }).await else { return };
+        let mut pruned = None;
+        {
+            let mut g = search_cache().lock().unwrap();
+            let keep: std::collections::HashSet<String> = docs.iter().map(|d| d.id.clone()).collect();
+            if vecs.retain_ids(&keep) {
+                pruned = Some(vecs.to_bytes());
+            }
+            let have: std::collections::HashSet<String> = g.docs.iter().map(|d| d.id.clone()).collect();
+            g.vecs = vecs;
+            for d in docs {
+                if !have.contains(&d.id) {
+                    g.docs.push(d);
+                }
+            }
+            g.loaded = true;
+        }
+        if let Some(bytes) = pruned {
+            let _ = tokio::task::spawn_blocking(move || store::save_bytes(VECTORS_FILE, &bytes)).await;
+        }
+        if !app.find.peek().trim().is_empty() && !crate::away() {
+            let mut app = app;
+            let next = *app.find_rev.peek() + 1;
+            app.find_rev.set(next);
+        }
+    });
 }
 
 pub(crate) fn search_upsert(c: &Conv, updated: i64, mut app: App) {
@@ -398,6 +433,15 @@ fn kick_semantic(mut app: App, q: String) {
         }
 
         // Backfill missing conversation chunks in small batches so queries never stall.
+        if BACKFILLING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        struct BackfillReset;
+        impl Drop for BackfillReset {
+            fn drop(&mut self) { BACKFILLING.store(false, std::sync::atomic::Ordering::SeqCst); }
+        }
+        let _reset = BackfillReset;
+        let mut unsaved = 0u32;
         loop {
             let batch: Vec<_> = {
                 let g = search_cache().lock().unwrap();
@@ -410,41 +454,67 @@ fn kick_semantic(mut app: App, q: String) {
             let Ok(done) = tokio::task::spawn_blocking(move || {
                 batch.into_iter().map(|p| { let v = e2.embed(&p.text); (p, v) }).collect::<Vec<_>>()
             }).await else { break };
-            let bytes = {
+            {
                 let mut g = search_cache().lock().unwrap();
                 for (p, v) in done {
                     g.vecs.put(p.id, p.seq, p.part, p.hash, &v);
                 }
-                g.vecs.to_bytes()
-            };
-            store::save_bytes(VECTORS_FILE, &bytes);
+            }
+            unsaved += 1;
+            if unsaved >= 5 {
+                unsaved = 0;
+                let _ = tokio::task::spawn_blocking(|| {
+                    let bytes = search_cache().lock().unwrap().vecs.to_bytes();
+                    store::save_bytes(VECTORS_FILE, &bytes);
+                }).await;
+            }
             if !app.find.peek().trim().is_empty() && !crate::away() {
                 let next = *app.find_rev.peek() + 1;
                 app.find_rev.set(next);
             }
         }
+        if unsaved > 0 {
+            let _ = tokio::task::spawn_blocking(|| {
+                let bytes = search_cache().lock().unwrap().vecs.to_bytes();
+                store::save_bytes(VECTORS_FILE, &bytes);
+            }).await;
+        }
     });
 }
 
 fn query_drawer(app: App, convs: &[Meta], q: &str, recent: bool) -> Vec<(Meta, crate::search::Hit)> {
-    ensure_search_loaded(convs);
     let q_trim = q.trim();
-    let (hits, needs_sem) = {
+    let (hits, needs_sem, warmed) = {
         let g = search_cache().lock().unwrap();
-        let qv = g.qcache.get(q_trim);
-        let missing = !g.vecs.missing(&g.docs).is_empty();
-        let h = crate::search::search(
-            q_trim,
-            &g.docs,
-            if qv.is_some() { Some(&g.vecs) } else { None },
-            qv,
-            60,
-            recent,
-            store::now(),
-        );
-        (h, qv.is_none() || missing)
+        if !g.loaded {
+            let title_docs: Vec<crate::search::Doc> = convs
+                .iter()
+                .map(|m| {
+                    let mut d = crate::search::Doc { id: m.id.clone(), title: m.title.clone(), updated: m.updated, messages: Vec::new(), ..Default::default() };
+                    d.prepare();
+                    d
+                })
+                .collect();
+            let h = crate::search::search(q_trim, &title_docs, None, None, 60, recent, store::now());
+            (h, false, false)
+        } else {
+            let qv = g.qcache.get(q_trim);
+            let missing = g.vecs.has_missing(&g.docs);
+            let h = crate::search::search(
+                q_trim,
+                &g.docs,
+                if qv.is_some() { Some(&g.vecs) } else { None },
+                qv,
+                60,
+                recent,
+                store::now(),
+            );
+            (h, qv.is_none() || missing, true)
+        }
     };
-    if needs_sem {
+    if !warmed {
+        warm_search_async(app);
+    } else if needs_sem {
         kick_semantic(app, q_trim.to_string());
     }
     let by_id: std::collections::HashMap<&str, &Meta> = convs.iter().map(|m| (m.id.as_str(), m)).collect();
@@ -1073,6 +1143,7 @@ pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() 
     let mut cost = 0.0;
     let mut refused = false;
     let mut suggest = None;
+    let mut dirty = false;
     'read: while let Some(chunk) = resp.next(stop).await {
         if stop() { finished = true; break }
         let chunk = match chunk { Ok(c) => c, Err(e) => { if !got_any { return Err(e) } break } };
@@ -1111,8 +1182,15 @@ pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() 
                     c["function"]["arguments"] = json!(old + a);
                 }
             }
+            dirty = true;
+        }
+        if dirty {
+            dirty = false;
             show(msg);
         }
+    }
+    if dirty {
+        show(msg);
     }
     for (i, c) in calls.iter_mut().enumerate() {
         if c["id"].as_str().unwrap_or("").is_empty() { c["id"] = json!(format!("call_{}_{i}", store::now())) }
@@ -1562,8 +1640,16 @@ fn privacy_badges(m: &Model) -> Vec<&'static str> {
 }
 
 /// Who makes a model: "Anthropic" from "Anthropic: Claude Opus 5".
-fn provider(m: &Model) -> String {
-    m.name.split_once(": ").map_or_else(|| m.id.split('/').next().unwrap_or("").to_string(), |(p, _)| p.to_string())
+pub(crate) fn provider_of(name: &str, id: &str) -> String {
+    name.split_once(": ").map_or_else(|| id.split('/').next().unwrap_or("").to_string(), |(p, _)| p.to_string())
+}
+
+fn provider_str(m: &Model) -> std::borrow::Cow<'_, str> {
+    if m.provider_name.is_empty() {
+        std::borrow::Cow::Owned(provider_of(&m.name, &m.id))
+    } else {
+        std::borrow::Cow::Borrowed(&m.provider_name)
+    }
 }
 
 /// Said when images meet a model that can't read them (the model list's `images` is false).
@@ -1572,15 +1658,68 @@ pub const IMAGES_NOT_SUPPORTED: &str = "This model does not support images.";
 // ---- views ----
 
 #[component]
+fn MessageList() -> Element {
+    let app = use_context::<App>();
+    let is_streaming = use_memo(move || app.live.read().is_some());
+    let streaming = is_streaming();
+    let c = app.conv.read();
+    let n = c.messages.len();
+    rsx! {
+        if n == 0 && !streaming {
+            {
+                let model = app.settings.read().model.clone();
+                let encrypted = app.settings.read().encrypted && api::has_session();
+                let capable = !encrypted && app.code.read().enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
+                let tools_on = crate::code::tools_on(&app);
+                let code_on = crate::code::code_on(&app);
+                let paid_tools = app.code.read().paid_tools;
+                rsx! {
+                    div { class: "empty", "Ask anything."
+                        if capable && (tools_on || code_on) {
+                            p { class: "muted", {match (code_on, tools_on, paid_tools) {
+                                (true, true, true) => "It can run code, make charts and pages, search the web and use paid tools billed to your balance.",
+                                (true, true, false) => "It can run code, make charts and pages and search the web.",
+                                (true, false, _) => "It can run code and make charts and pages.",
+                                (false, _, true) => "It can search the web and use paid tools billed to your balance.",
+                                (false, _, false) => "It can search the web.",
+                            }} }
+                        }
+                    }
+                }
+            }
+        }
+        for (i, m) in c.messages.iter().enumerate() {
+            MsgView { key: "{c.id}-{i}", i, m: m.clone(), last: i + 1 == n && !streaming }
+        }
+    }
+}
+
+#[component]
+fn LiveMsgView() -> Element {
+    let app = use_context::<App>();
+    let live = app.live.read().clone();
+    let conv_id = use_memo(move || app.conv.read().id.clone());
+    let msg_idx = use_memo(move || app.conv.read().messages.len());
+    let id = conv_id();
+    let n = msg_idx();
+    rsx! {
+        if let Some(m) = live {
+            MsgView { key: "{id}-live", i: n, m, last: false, live: true }
+        }
+    }
+}
+
+#[component]
 pub fn ChatView() -> Element {
     let mut app = use_context::<App>();
-    let mut text = use_signal(String::new);
+    let draft = use_signal(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
+    let mut has_text = use_signal(|| false);
     // The + menu in the message box (Attach files, Tools, Code), as on the web.
     let mut menu = use_signal(|| false);
-    let c = app.conv.read().clone();
-    let live = app.live.read().clone();
+    let is_streaming = use_memo(move || app.live.read().is_some());
+    let is_temp = use_memo(move || app.conv.read().temp);
+    let streaming = is_streaming();
     let model = app.settings.read().model.clone();
-    let streaming = live.is_some();
     // Tools and code need to read the text: none in an encrypted chat.
     let encrypted = app.settings.read().encrypted && api::has_session();
     let capable = !encrypted && app.code.read().enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
@@ -1590,7 +1729,6 @@ pub fn ChatView() -> Element {
     let code_on = crate::code::code_on(&app);
     let _ = TOR.read();
     let tor_on = crate::code::code_blocked();
-    let n = c.messages.len();
 
     // The first message waits for the AI providers sheet (iPhone); the text stays meanwhile.
     let mut consent = use_signal(|| false);
@@ -1600,13 +1738,14 @@ pub fn ChatView() -> Element {
             app.say(IMAGES_NOT_SUPPORTED);
             return;
         }
-        if needs_consent() && !(text.peek().trim().is_empty() && app.attach.peek().is_empty() && app.docs.peek().is_empty()) {
+        let t = draft.peek().borrow().clone();
+        if needs_consent() && !(t.trim().is_empty() && app.attach.peek().is_empty() && app.docs.peek().is_empty()) {
             consent.set(true);
             return;
         }
-        let t = text.peek().clone();
         js("const c = document.getElementById('composer'); c.value = ''; c.style.height = ''");
-        text.set(String::new());
+        draft.peek().borrow_mut().clear();
+        has_text.set(false);
         send(app, t);
     };
 
@@ -1626,23 +1765,8 @@ pub fn ChatView() -> Element {
                 button { class: "icon", onclick: move |_| { new_chat(app); }, "＋" }
             }
             div { id: "msgs",
-                if n == 0 && !streaming {
-                    div { class: "empty", "Ask anything."
-                        if capable && (tools_on || code_on) {
-                            p { class: "muted", {match (code_on, tools_on, app.code.read().paid_tools) {
-                                (true, true, true) => "It can run code, make charts and pages, search the web and use paid tools billed to your balance.",
-                                (true, true, false) => "It can run code, make charts and pages and search the web.",
-                                (true, false, _) => "It can run code and make charts and pages.",
-                                (false, _, true) => "It can search the web and use paid tools billed to your balance.",
-                                (false, _, false) => "It can search the web.",
-                            }} }
-                        }
-                    }
-                }
-                for (i, m) in c.messages.iter().enumerate() {
-                    MsgView { key: "{c.id}-{i}", i, m: m.clone(), last: i + 1 == n && !streaming }
-                }
-                if let Some(m) = live { MsgView { key: "{c.id}-live", i: n, m, last: false, live: true } }
+                MessageList {}
+                LiveMsgView {}
             }
             if *app.waiting.read() {
                 div { class: "waiting", "Waiting for Obscurify. This picks up by itself." }
@@ -1685,7 +1809,12 @@ pub fn ChatView() -> Element {
                     div { class: "menu-veil", onclick: move |_| menu.set(false) }
                 }
                 div { class: "line",
-                    textarea { id: "composer", rows: 1, placeholder: if app.conv.read().temp { "Temporary chat" } else { "Message" }, oninput: move |e| text.set(e.value()) }
+                    textarea { id: "composer", rows: 1, placeholder: if is_temp() { "Temporary chat" } else { "Message" }, oninput: move |e| {
+                        let v = e.value();
+                        let nonempty = !v.trim().is_empty();
+                        *draft.peek().borrow_mut() = v;
+                        if *has_text.peek() != nonempty { has_text.set(nonempty); }
+                    } }
                     div { class: "plus-wrap",
                         button { class: if *menu.read() { "plus open" } else { "plus" }, aria_label: "Attach, tools and code", aria_expanded: "{menu}",
                             onclick: move |_| { let v = !*menu.peek(); menu.set(v) },
@@ -1738,7 +1867,7 @@ pub fn ChatView() -> Element {
                             svg { view_box: "0 0 24 24", width: "18", height: "18", rect { x: "5", y: "5", width: "14", height: "14", rx: "2", fill: "currentColor" } }
                         }
                     } else {
-                        button { class: if text.read().trim().is_empty() && app.attach.read().is_empty() && app.docs.read().is_empty() { "send idle" } else { "send" }, aria_label: "Send", onclick: move |_| do_send(),
+                        button { class: if !*has_text.read() && app.attach.read().is_empty() && app.docs.read().is_empty() { "send idle" } else { "send" }, aria_label: "Send", onclick: move |_| do_send(),
                             svg { view_box: "0 0 24 24", width: "22", height: "22",
                                 path { d: "M12 19V5M5.5 11.5L12 5l6.5 6.5", fill: "none", stroke: "currentColor", stroke_width: "2.5", stroke_linecap: "round", stroke_linejoin: "round" }
                             }
@@ -1849,16 +1978,7 @@ fn PrivateSetup() -> Element {
 /// While an answer arrives it ends in ciphertext, fresh bytes every 110 ms, like the web.
 #[component]
 fn CipherTail() -> Element {
-    let group = || format!("{:04x}", rand::random::<u16>());
-    let mut text = use_signal(String::new);
-    use_future(move || async move {
-        loop {
-            // Never while the app is away: on an iPhone that render would stop the answer itself.
-            if !crate::away() { text.set(format!("{} {} {} ", group(), group(), group())) }
-            crate::sleep(110).await;
-        }
-    });
-    rsx! { div { class: "cipher-tail", "aria-hidden": "true", "{text}" } }
+    rsx! { div { class: "cipher-tail", "aria-hidden": "true" } }
 }
 
 #[component]
@@ -2208,9 +2328,11 @@ fn ago(ms: i64) -> String {
 #[component]
 fn Drawer() -> Element {
     let mut app = use_context::<App>();
+    use_hook(move || warm_search_async(app));
     let mut confirm = use_signal(|| None::<String>);
     let mut wiping = use_signal(|| false);
-    let mut renaming = use_signal(|| None::<(String, String)>);
+    let mut renaming = use_signal(|| None::<String>);
+    let rename_draft = use_signal(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
     let current = app.conv.read().id.clone();
     let temp = app.conv.read().temp;
     let encrypted = app.settings.read().encrypted && api::has_session();
@@ -2284,14 +2406,20 @@ fn Drawer() -> Element {
                     }
                 }
             }
-            if let Some((rid, draft)) = renaming() {
+            if let Some(rid) = renaming() {
                 div { class: "wipe-ask",
-                    input { class: "field rename-input", value: "{draft}", placeholder: "Chat title",
-                        oninput: { let rid = rid.clone(); move |e| renaming.set(Some((rid.clone(), e.value()))) } }
+                    input {
+                        key: "rename-{rid}",
+                        class: "field rename-input",
+                        initial_value: "{rename_draft.peek().borrow()}",
+                        placeholder: "Chat title",
+                        oninput: move |e| *rename_draft.peek().borrow_mut() = e.value(),
+                    }
                     div { class: "row end",
                         button { onclick: move |_| renaming.set(None), "Cancel" }
-                        button { class: "go", id: "rename-save", onclick: { let rid = rid.clone(); let draft = draft.clone(); move |_| {
-                            rename_chat(app, &rid, &draft);
+                        button { class: "go", id: "rename-save", onclick: { let rid = rid.clone(); move |_| {
+                            let title = rename_draft.peek().borrow().clone();
+                            rename_chat(app, &rid, &title);
                             renaming.set(None);
                         } }, "Save" }
                     }
@@ -2338,7 +2466,8 @@ fn Drawer() -> Element {
                             "data-ctx": "1",
                             oncontextmenu: { let id = m.id.clone(); let t = m.title.clone(); move |e| {
                                 e.prevent_default();
-                                renaming.set(Some((id.clone(), t.clone())));
+                                *rename_draft.peek().borrow_mut() = t.clone();
+                                renaming.set(Some(id.clone()));
                             } },
                             onclick: { let id = m.id.clone(); let jump = hit.clone(); move |_| {
                                 let id = id.clone();
@@ -2368,7 +2497,7 @@ fn Drawer() -> Element {
                             span { class: "when", {ago(m.updated)} }
                         }
                         if confirm.read().as_deref() == Some(&m.id) {
-                            button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { renaming.set(Some((id.clone(), t.clone()))); confirm.set(None) } }, "Rename" }
+                            button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { *rename_draft.peek().borrow_mut() = t.clone(); renaming.set(Some(id.clone())); confirm.set(None) } }, "Rename" }
                             button { class: "danger", style: "padding: 4px 10px", onclick: { let id = m.id.clone(); move |_| { delete(app, &id); confirm.set(None) } }, "Delete" }
                         } else {
                             button { class: "bare", onclick: { let id = m.id.clone(); move |_| confirm.set(Some(id.clone())) }, "✕" }
@@ -2570,69 +2699,108 @@ fn needs_plan(id: &str, access: Option<Access>, frontier: &[String], uncensored:
 #[component]
 fn Models() -> Element {
     let mut app = use_context::<App>();
-    // Which models can answer right now, asked again each time the picker opens. The chosen model
-    // is never changed by this.
+    // Which models can answer right now, checked off the UI thread when opening the picker.
     use_future(move || async move {
         let mut app = app;
-        let Ok(v) = api::public("GET", "/models", None).await else { return };
-        let Some(list) = v["data"].as_array() else { return };
-        let down: std::collections::HashSet<&str> = list.iter().filter(|m| m["available"] == false).filter_map(|m| m["id"].as_str()).collect();
+        let Ok(Ok(down)) = tokio::spawn(async {
+            let v = api::public("GET", "/models", None).await?;
+            let down: std::collections::HashSet<String> = v["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| m["available"] == false)
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect();
+            Ok::<_, String>(down)
+        })
+        .await
+        else {
+            return;
+        };
         if app.models.peek().iter().any(|m| m.available == down.contains(m.id.as_str())) {
             for m in app.models.write().iter_mut() { m.available = !down.contains(m.id.as_str()) }
         }
     });
-    let favs = app.settings.read().favorites.clone();
-    let encrypting = app.settings.read().encrypted && api::has_session();
-    let fav_ok = { let ms = app.models.read(); favs.iter().any(|f| !encrypting || ms.iter().any(|m| &m.id == f && m.e2ee)) };
+    let fav_ok = {
+        let s = app.settings.read();
+        let encrypting = s.encrypted && api::has_session();
+        let ms = app.models.read();
+        s.favorites.iter().any(|f| !encrypting || ms.iter().any(|m| &m.id == f && m.e2ee))
+    };
     let mut cat = use_signal(move || if fav_ok { "Favorites" } else { "All" });
     let mut q = use_signal(String::new);
-    let favs = app.settings.read().favorites.clone();
-    let frontier = app.frontier.read().clone();
-    let uncensored = app.uncensored.read().clone();
-    let access = *app.access.read();
     let mut prov = use_signal(|| None::<String>);
-    let models = app.models.read().clone();
+    let settings = app.settings.read();
+    let current = settings.model.clone();
+    let favs = &settings.favorites;
+    let fav_set: std::collections::HashSet<&str> = favs.iter().map(|s| s.as_str()).collect();
+    let encrypted = settings.encrypted && api::has_session();
+    let frontier = app.frontier.read();
+    let uncensored = app.uncensored.read();
+    let access = *app.access.read();
+    let models = app.models.read();
     let query = q.read().to_lowercase();
     let c = *cat.read();
-    // Encrypted on: only models that take encrypted requests.
-    let encrypted = app.settings.read().encrypted && api::has_session();
-    let any = |id: &str, pats: &[&str]| pats.iter().any(|p| glob(id, p));
-    let needs = |id: &str| needs_plan(id, access, &frontier, &uncensored);
-    let in_cat = |m: &Model, k: &str| {
+    let in_cat = |m: &Model, k: &str, fset: &std::collections::HashSet<&str>, fr: &[String], un: &[String]| {
         let free = m.prompt == 0.0 && m.completion == 0.0;
         match k {
-            "Favorites" => favs.contains(&m.id),
+            "Favorites" => fset.contains(m.id.as_str()),
             "Free" => free,
             "Cheap" => free || (m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
-            "Reasoning" => any(&m.id, &REASONING),
-            "Uncensored" => uncensored.iter().any(|p| glob(&m.id, p)),
-            "Frontier" => frontier.iter().any(|p| glob(&m.id, p)),
+            "Reasoning" => REASONING.iter().any(|p| glob(&m.id, p)),
+            "Uncensored" => un.iter().any(|p| glob(&m.id, p)),
+            "Frontier" => fr.iter().any(|p| glob(&m.id, p)),
             "All" => true,
             _ => m.categories.iter().any(|c| c == k),
         }
     };
     // Categories with models the plan can use come first and ones it can't use any of last;
     // empty ones are hidden (Favorites stays, to say how to fill it).
-    let mut chips: Vec<(&'static str, bool)> = CATEGORIES.iter().filter(|&&k| !PLAY || !matches!(k, "Uncensored" | "Roleplay")).filter_map(|&k| {
-        let mut ms = models.iter().filter(|m| (!encrypted || m.e2ee) && in_cat(m, k)).peekable();
-        if ms.peek().is_none() { return (k == "Favorites" || k == "All").then_some((k, false)) }
-        Some((k, ms.all(|m| needs(&m.id).is_some())))
-    }).collect();
-    chips.sort_by_key(|&(_, locked)| locked);
+    let chips_memo = use_memo(move || {
+        let s = app.settings.read();
+        let enc = s.encrypted && api::has_session();
+        let fset: std::collections::HashSet<&str> = s.favorites.iter().map(|f| f.as_str()).collect();
+        let fr = app.frontier.read();
+        let un = app.uncensored.read();
+        let acc = *app.access.read();
+        let ms_all = app.models.read();
+        let mut out: Vec<(&'static str, bool)> = CATEGORIES.iter().filter(|&&k| !PLAY || !matches!(k, "Uncensored" | "Roleplay")).filter_map(|&k| {
+            let free_or = |m: &Model, k: &str| {
+                let free = m.prompt == 0.0 && m.completion == 0.0;
+                match k {
+                    "Favorites" => fset.contains(m.id.as_str()),
+                    "Free" => free,
+                    "Cheap" => free || (m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
+                    "Reasoning" => REASONING.iter().any(|p| glob(&m.id, p)),
+                    "Uncensored" => un.iter().any(|p| glob(&m.id, p)),
+                    "Frontier" => fr.iter().any(|p| glob(&m.id, p)),
+                    "All" => true,
+                    _ => m.categories.iter().any(|c| c == k),
+                }
+            };
+            let mut ms = ms_all.iter().filter(|m| (!enc || m.e2ee) && free_or(m, k)).peekable();
+            if ms.peek().is_none() { return (k == "Favorites" || k == "All").then_some((k, false)) }
+            Some((k, ms.all(|m| needs_plan(&m.id, acc, &fr, &un).is_some())))
+        }).collect();
+        out.sort_by_key(|&(_, locked)| locked);
+        out
+    });
+    let chips = chips_memo();
+    let needs = |id: &str| needs_plan(id, access, &frontier, &uncensored);
     // A search looks through every model, whatever category is picked.
     let shown: Vec<&Model> = models.iter()
         .filter(|m| !encrypted || m.e2ee)
-        .filter(|m| !query.is_empty() || in_cat(m, c))
-        .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query) || m.id.to_lowercase().contains(&query))
+        .filter(|m| !query.is_empty() || in_cat(m, c, &fav_set, &frontier, &uncensored))
+        .filter(|m| query.is_empty() || if !m.search_lower.is_empty() { m.search_lower.contains(&query) } else { m.name.to_lowercase().contains(&query) || m.id.to_lowercase().contains(&query) })
         .collect();
     // Only providers with models in the category (or the search) are offered; a picked provider
     // the category doesn't have stops filtering until one that has it is picked again.
-    let mut providers: Vec<String> = shown.iter().map(|m| provider(m)).collect();
+    let mut providers: Vec<String> = shown.iter().map(|m| provider_str(m).into_owned()).collect();
     providers.sort_by_key(|p| p.to_lowercase());
     providers.dedup();
     let chosen = prov.read().clone().filter(|p| providers.contains(p));
     let (usable, locked): (Vec<Model>, Vec<Model>) = shown.into_iter()
-        .filter(|m| chosen.as_ref().is_none_or(|p| &provider(m) == p))
+        .filter(|m| chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p))
         .cloned()
         .partition(|m| needs(&m.id).is_none());
     let locked: Vec<(Model, &'static str)> = locked.into_iter().map(|m| { let n = needs(&m.id).unwrap_or(""); (m, n) }).collect();
@@ -2642,7 +2810,7 @@ fn Models() -> Element {
     let ordering = c == "Favorites" && query.is_empty();
     let listed: Vec<(Model, Option<&'static str>, bool)> = if !ordering { vec![] } else {
         favs.iter().filter_map(|f| match models.iter().find(|m| &m.id == f) {
-            Some(m) => ((!encrypted || m.e2ee) && chosen.as_ref().is_none_or(|p| &provider(m) == p)).then(|| (m.clone(), needs(f), false)),
+            Some(m) => ((!encrypted || m.e2ee) && chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p)).then(|| (m.clone(), needs(f), false)),
             None => (!PLAY && !encrypted && chosen.is_none() && !models.is_empty())
                 .then(|| (Model { id: f.clone(), name: f.clone(), ..Default::default() }, None, true)),
         }).collect()
@@ -2672,10 +2840,10 @@ fn Models() -> Element {
             }
             div { class: "scroll", style: "padding: 0",
                 if usable.is_empty() && locked.is_empty() && listed.is_empty() { p { class: "muted", style: "padding: 16px", if c == "Favorites" { "Star models to keep them here." } else { "No models" } } }
-                for (m, n, gone) in listed { ModelRow { key: "fav-{m.id}", m: m.clone(), needs: n, gone, sortable, new_chats: new_chats.as_ref() == Some(&m.id) } }
-                for m in usable { ModelRow { key: "{m.id}", m: m.clone(), needs: None } }
+                for (m, n, gone) in listed { ModelRow { key: "fav-{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: n, gone, sortable, new_chats: new_chats.as_ref() == Some(&m.id) } }
+                for m in usable { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: None } }
                 if !locked.is_empty() { h2 { class: "group", if !PLAY || crate::web_upgrade_allowed() { "Upgrade to use" } else { "Not on your plan" } } }
-                for (m, n) in locked { ModelRow { key: "{m.id}", m: m.clone(), needs: Some(n) } }
+                for (m, n) in locked { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: Some(n) } }
             }
         }
     }
@@ -2687,11 +2855,9 @@ fn Models() -> Element {
 /// `sortable`: in the Favorites list, the row has a handle to drag it by (see BRIDGE).
 /// `new_chats`: the favorite new chats start on.
 #[component]
-fn ModelRow(m: Model, needs: Option<&'static str>, #[props(default)] gone: bool, #[props(default)] sortable: bool, #[props(default)] new_chats: bool) -> Element {
+fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[props(default)] gone: bool, #[props(default)] sortable: bool, #[props(default)] new_chats: bool) -> Element {
     let mut app = use_context::<App>();
-    let current = app.settings.read().model.clone();
-    let fav = app.settings.read().favorites.contains(&m.id);
-    let class = format!("pick row{}{}", if m.id == current { " on" } else { "" }, if needs.is_some() || gone || !m.available { " locked" } else { "" });
+    let class = format!("pick row{}{}", if selected { " on" } else { "" }, if needs.is_some() || gone || !m.available { " locked" } else { "" });
     rsx! {
         div { class, style: "padding: 10px 16px", aria_disabled: (gone || !m.available).then_some("true"), "data-fav": sortable.then(|| m.id.clone()),
             div { class: "grow", onclick: { let m = m.clone(); move |_| {
