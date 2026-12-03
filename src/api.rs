@@ -558,8 +558,13 @@ pub async fn tee_get(path: &str, headers: &[(&str, String)], timeout: u64, chat:
     Ok((status, text))
 }
 
-fn verifier_options() -> obscurify_tee_verify::Options {
-    obscurify_tee_verify::Options { pccs_url: format!("{}/tee/pccs", base()), ..Default::default() }
+pub(crate) fn verifier_options() -> obscurify_tee_verify::Options {
+    // The release check asks Base through our relay, so no Base node sees the phone's address.
+    obscurify_tee_verify::Options {
+        pccs_url: format!("{}/tee/pccs", base()),
+        base_rpc_url: Some(format!("{}/tee/release", base())),
+        ..Default::default()
+    }
 }
 
 /// Starts an end-to-end encrypted chat completion: the TEE gateway's attestation is fetched with a
