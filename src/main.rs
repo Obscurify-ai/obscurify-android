@@ -499,7 +499,15 @@ impl App {
         bg(async move {
             code::load(self).await;
             api::refresh_mirrors().await;
-            if let Ok(v) = api::get("/get_user_balance").await {
+            let mut balance = api::get("/get_user_balance").await;
+            // An account whose API keys are in use gets this phone's wallet money back first,
+            // when its balance is under $1 (private::give_back_if_needed).
+            if let Ok(v) = &balance {
+                if private::give_back_if_needed(v).await {
+                    balance = api::get("/get_user_balance").await;
+                }
+            }
+            if let Ok(v) = balance {
                 // Plus what this phone's wallet holds: still the customer's money.
                 let held = private::spending().await["prepaid_millicents"].as_i64().unwrap_or(0) as f64 / 100_000.0;
                 let spendable = v["spendable_balance"]

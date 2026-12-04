@@ -126,16 +126,64 @@ pub(crate) fn seed() -> Option<[u8; 32]> {
     seed.try_into().ok()
 }
 
+/// Under this balance an account whose API keys are in use gets the wallet's money back.
+const GIVE_BACK_UNDER: f64 = 1.0;
+
+/// An account whose API keys are in use (GET /get_user_balance `api_user`) keeps nothing ahead in
+/// the wallet (a chat takes $1 when it needs it), and what the wallet holds goes back to the
+/// balance when that is under $1, so the keys can spend it (contact obscurify:1284). Others keep
+/// $2 ahead, privately.
 async fn start() -> Result<Manager, String> {
     let seed = seed().ok_or("no seed")?;
     let saved = store::load::<Option<serde_json::Value>>(STATE_FILE).map(|v| v.to_string());
+    let account = api::get("/get_user_balance").await.unwrap_or(serde_json::Value::Null);
+    let api_user = account["api_user"].as_bool().unwrap_or(false);
     let mut m = Manager::connect(&api::base(), Seed(seed), saved.as_deref()).await.map_err(|e| format!("{e:#}"))?;
     m.api_key = api::post("/tokens", json!({})).await.ok().and_then(|v| v["token"].as_str().map(str::to_string));
+    if api_user {
+        m.policy.keep_cents = 0;
+    }
     if let Err(e) = m.start().await {
         eprintln!("private: restore: {e:#}");
     }
+    if api_user && account["balance"].as_f64().is_some_and(|b| b < GIVE_BACK_UNDER) {
+        give_back(&mut m).await;
+    }
     save(&m);
     Ok(m)
+}
+
+/// The wallet's money back onto the balance (`POST /vouchers/redeem`); open sessions' comes back
+/// when they close. Only what the server took leaves the wallet.
+async fn give_back(m: &mut Manager) {
+    let codes = m.redeemable();
+    let mut taken = Vec::new();
+    for part in codes.chunks(20) {
+        let Ok(v) = api::post("/vouchers/redeem", json!({"vouchers": part})).await else { break };
+        for (code, r) in part.iter().zip(v["results"].as_array().into_iter().flatten()) {
+            if matches!(r["status"].as_str(), Some("credited" | "already_redeemed")) {
+                taken.push(code.clone());
+            }
+        }
+    }
+    if !taken.is_empty() {
+        m.forget_vouchers(&taken);
+    }
+}
+
+/// The app opened, or Account was shown: an account whose API keys are in use and whose balance
+/// is under $1 gets this phone's wallet money back (`start`). True when the wallet was started
+/// for it, so the caller reads the balance again.
+pub async fn give_back_if_needed(account: &serde_json::Value) -> bool {
+    if !account["api_user"].as_bool().unwrap_or(false) || !account["balance"].as_f64().is_some_and(|b| b < GIVE_BACK_UNDER) {
+        return false;
+    }
+    // A wallet already running gave back when it started.
+    let running = state().lock().await.is_some();
+    if running || spending().await["prepaid_millicents"].as_i64().unwrap_or(0) < 1_000 {
+        return false;
+    }
+    ready().await.is_some()
 }
 
 async fn ready() -> Option<tokio::sync::MutexGuard<'static, Option<Manager>>> {
@@ -196,11 +244,10 @@ pub async fn secret_for(chat: Option<&str>) -> Result<Option<String>, String> {
 }
 
 /// What the account said when it last refused to fill the wallet, when that was a plan's weekly
-/// or 5-hour limit used up (and when it starts over), or that what is left on the account stays
-/// there for its API key (an account under $10 keeps its last $1).
+/// or 5-hour limit used up (and when it starts over).
 async fn limit_note() -> Option<String> {
     let g = state().lock().await;
-    g.as_ref()?.account_note().filter(|n| n.contains("usage is used up") || n.contains("stays there for your API key")).map(String::from)
+    g.as_ref()?.account_note().filter(|n| n.contains("usage is used up")).map(String::from)
 }
 
 /// When the manager says a chat waits for the wallet (set to wait instead of funding at once):

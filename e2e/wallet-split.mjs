@@ -7,6 +7,7 @@
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { launch, adb, ok, shot, sleep, agentSwitches, wordsOn } from './lib.mjs';
+import { accountKey } from '../../obscurify-cli/lib/account.mjs';
 
 const PORT = +(process.env.UPSTREAM_PORT || 8141);
 const DB = process.env.DB || 'obscurify_wt_wallet_refill';
@@ -25,7 +26,7 @@ const { page } = await launch(true);
 await page.getByText('Create one').click();
 await page.locator('.check input').check();
 await page.getByRole('button', { name: 'Create Account' }).click();
-await wordsOn(page, '.number', 40000);
+const code = await wordsOn(page, '.number', 40000);
 const id = sql('SELECT id FROM users WHERE NOT is_session ORDER BY created_at DESC LIMIT 1');
 sql(`DELETE FROM transactions WHERE user_id = '${id}'; UPDATE users SET balance = 5 WHERE id = '${id}'; INSERT INTO transactions (user_id, amount, transaction_type) VALUES ('${id}', 5, 'deposit')`);
 const balance = () => Number(sql(`SELECT balance FROM users WHERE id = '${id}'`));
@@ -61,5 +62,19 @@ shot('wallet-split');
 ok(onAccount === 3, `Account shows what is on the account: $${onAccount}`);
 ok(inWallet > 1.9 && inWallet <= 2, `  and what this phone's private wallet holds: $${inWallet}`);
 ok(Math.abs(total - (onAccount + inWallet)) < 0.011, `  adding up to the balance shown ($${total})`);
+// The account's API key spends the balance. The next time the app opens, this phone's wallet
+// money goes back to the balance with nothing to tap, and the key works again.
+const UP = `http://127.0.0.1:${PORT}`;
+const post = (path, body, headers = {}) => fetch(UP + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+const key = (await (await post('/generate_token', { account_key: accountKey(code) })).json()).token;
+const apiCall = () => post('/v1/chat/completions', { model: process.env.API_MODEL || 'meta-llama/llama-3.1-8b-instruct', max_tokens: 5, messages: [{ role: 'user', content: 'Say hi' }] }, { Authorization: 'Bearer ' + key });
+ok((await apiCall()).status === 200, 'the API key works');
+sql(`UPDATE users SET balance = 0 WHERE id = '${id}'`);
+ok((await apiCall()).status === 402, '  until it has spent the balance');
+await launch(false);
+let back = 0;
+for (let i = 0; i < 60 && !(back > 1); i++) { await sleep(1000); back = balance(); }
+ok(back > 1.5 && back <= 2, `the app gave this phone's wallet money back to the balance on opening: $${back}`);
+ok((await apiCall()).status === 200, '  and the key works again');
 recorder.close();
 process.exit(0);
