@@ -306,3 +306,5 @@ details.thinking > :not(summary) { margin: 8px 12px; }
 .callout h3 { margin: 0 0 6px; color: var(--g); font-size: 17px; }
 .callout p { margin: 0 0 12px; color: #ddd; line-height: 1.45; }
 .callout a { color: var(--g); }
+.balance-split { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 10px 0 0; color: var(--m); font-size: 14px; }
+.balance-split dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }

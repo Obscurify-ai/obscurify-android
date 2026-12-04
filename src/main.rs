@@ -1543,6 +1543,18 @@ fn Account() -> Element {
                             button { class: "go", onclick: move |_| open_url(&format!("{}/account", api::BASE)), "Add funds" }
                         }
                     }
+                    // Where it is, when this phone's private wallet holds some: the API key spends
+                    // only what is on the account.
+                    if let (Some(all), held) = (*app.balance.read(), held_in(&mine.read())) {
+                        if held >= 0.005 {
+                            dl { class: "balance-split",
+                                dt { "On your account (API key)" }
+                                dd { class: "on-account", {usd((all - held).max(0.0))} }
+                                dt { "In this phone's private wallet" }
+                                dd { class: "in-wallet", {usd(held)} }
+                            }
+                        }
+                    }
                     if w.held_cents() > 0 && !PLAY {
                         p { class: "muted", "{cents(w.held_cents())} received and waiting to be added to your balance." }
                     }

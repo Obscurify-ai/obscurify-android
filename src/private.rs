@@ -196,10 +196,11 @@ pub async fn secret_for(chat: Option<&str>) -> Result<Option<String>, String> {
 }
 
 /// What the account said when it last refused to fill the wallet, when that was a plan's weekly
-/// or 5-hour limit used up (and when it starts over).
+/// or 5-hour limit used up (and when it starts over), or that what is left on the account stays
+/// there for its API key (an account under $10 keeps its last $1).
 async fn limit_note() -> Option<String> {
     let g = state().lock().await;
-    g.as_ref()?.account_note().filter(|n| n.contains("usage is used up")).map(String::from)
+    g.as_ref()?.account_note().filter(|n| n.contains("usage is used up") || n.contains("stays there for your API key")).map(String::from)
 }
 
 /// When the manager says a chat waits for the wallet (set to wait instead of funding at once):
