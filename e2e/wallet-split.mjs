@@ -1,5 +1,5 @@
 // A $5 account chats privately on the phone. The private wallet takes $1 from the account at a time
-// (unlinkable-inference 0.4), not the whole $5, so the account's own API key keeps working; Account
+// until it holds $2 (unlinkable-inference 0.4), not the whole $5, so the account's own API key keeps working; Account
 // shows the balance and where it is: on the account (what the API key spends) and in this phone's
 // private wallet (Obscurify contact 1284: the balance said $5 while the key got 402).
 //   OBSCURIFY_API=http://127.0.0.1:8233 DEVTOOLS=1 ./build.sh x86_64 && adb install -r target/obscurify.apk
@@ -47,7 +47,7 @@ await page.waitForFunction(() => document.querySelectorAll('.msg.assistant, .msg
 const said = (await page.locator('.msg.assistant, .msg.err').last().innerText()).trim();
 ok(/apple/i.test(said), `the chat answers (${said.slice(0, 60)})`);
 ok(chats.length > 0 && chats.every((c) => /^Bearer sk-unl1_/.test(c.auth) && !c.cookie), '  privately: a session secret, no cookie');
-ok(balance() === 4, `the wallet took $1, not the whole $5 (account holds ${balance()})`);
+ok(balance() === 3, `the wallet took $2, $1 at a time, not the whole $5 (account holds ${balance()})`);
 
 await page.locator('.bar .icon').first().click();
 await page.locator('.foot button', { hasText: 'Account' }).click();
@@ -58,8 +58,8 @@ const total = await dollars('.big');
 const onAccount = await dollars('.balance-split .on-account');
 const inWallet = await dollars('.balance-split .in-wallet');
 shot('wallet-split');
-ok(onAccount === 4, `Account shows what is on the account: $${onAccount}`);
-ok(inWallet > 0.9 && inWallet <= 1, `  and what this phone's private wallet holds: $${inWallet}`);
+ok(onAccount === 3, `Account shows what is on the account: $${onAccount}`);
+ok(inWallet > 1.9 && inWallet <= 2, `  and what this phone's private wallet holds: $${inWallet}`);
 ok(Math.abs(total - (onAccount + inWallet)) < 0.011, `  adding up to the balance shown ($${total})`);
 recorder.close();
 process.exit(0);
