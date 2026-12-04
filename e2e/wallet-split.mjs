@@ -62,6 +62,15 @@ shot('wallet-split');
 ok(onAccount === 3, `Account shows what is on the account: $${onAccount}`);
 ok(inWallet > 1.9 && inWallet <= 2, `  and what this phone's private wallet holds: $${inWallet}`);
 ok(Math.abs(total - (onAccount + inWallet)) < 0.011, `  adding up to the balance shown ($${total})`);
+// Under the two amounts, a link to why the balance is in two places, opened in the browser.
+const how = page.locator('.balance-how', { hasText: 'How this works' });
+ok(await how.isVisible(), 'a "How this works" link sits under them');
+adb('logcat', '-c');
+await how.click();
+let opened = '';
+for (let i = 0; i < 20 && !opened.includes('your-balance-and-your-api-key'); i++) { await sleep(500); opened = adb('shell', "logcat -d | grep -o 'capturedLink=[^ ]*' || true"); }
+ok(/blog\/unlinkable_inference#your-balance-and-your-api-key/.test(opened), '  and opens the part of the article that explains it');
+await launch(false, true);
 // The account's API key spends the balance. The next time the app opens, this phone's wallet
 // money goes back to the balance with nothing to tap, and the key works again.
 const UP = `http://127.0.0.1:${PORT}`;

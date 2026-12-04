@@ -1561,6 +1561,7 @@ fn Account() -> Element {
                                 dt { "In this phone's private wallet" }
                                 dd { class: "in-wallet", {usd(held)} }
                             }
+                            a { class: "balance-how", onclick: move |_| open_url(&format!("{}/blog/unlinkable_inference#your-balance-and-your-api-key", api::BASE)), "How this works" }
                         }
                     }
                     if w.held_cents() > 0 && !PLAY {

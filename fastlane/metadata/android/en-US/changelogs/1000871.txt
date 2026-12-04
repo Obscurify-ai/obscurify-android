@@ -1,0 +1,1 @@
+Account has a "How this works" link under your balance, explaining why it's split between your account (API key) and this phone's private wallet.
