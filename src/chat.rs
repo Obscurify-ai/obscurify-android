@@ -2923,14 +2923,14 @@ fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[
                         app.screen.set(Screen::Account);
                         return;
                     }
-                    if gone { return app.say("This model is no longer offered") }
+                    if gone { return app.say("This model is offline") }
                     if !m.available { return app.say(format!("{} is unavailable right now", m.name)) }
                     app.settings.write().model = m.id.clone();
                     app.save_settings();
                     app.overlay.set(Overlay::None);
                 } },
                 div { "{m.name}" if !gone && !m.available { " (Unavailable)" } if new_chats { span { class: "new-chats", "New chats" } } }
-                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else { {per_million(&m)} }
+                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "Offline" } else { {per_million(&m)} }
                     for b in privacy_badges(&m) { span { class: "badge", "{b}" } }
                 }
             }
