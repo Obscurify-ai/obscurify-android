@@ -68,6 +68,10 @@ uses encryption, standard algorithms; then upload the French declaration or leav
 
 Not set in Info.plist for now (2026-11-25): with YES there, App Store validation wants the `ITSEncryptionExportComplianceCode` that approved documentation gives (error 90592), and the French declaration isn't filed yet. Each build's answer is given in App Store Connect until then; once Apple approves the documentation, its code goes in Info.plist (`tools/ios.sh` bundle). Builds are answered "standard encryption, not available in France" (exempt), so **France stays out of Pricing and Availability** until the French declaration is approved; then add France and the code.
 
+### United Kingdom exclusion (`GBR`)
+
+**`GBR` (United Kingdom) is permanently excluded from App Store availability** (`available: false` in App Store Connect alongside `FRA` and `CHN`, set 2026-12-08) due to UK Online Safety Act requirements. Do not enable the UK territory on App Store Connect.
+
 ## What's different on iOS
 
 `crate::IOS` (`cfg!(target_os = "ios")`) gates it, next to `crate::PLAY`. `src/ios.rs` refuses to

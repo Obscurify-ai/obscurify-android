@@ -17,6 +17,7 @@ simulator e2e run, `tools/ios.sh e2e`). Everything here is a draft for Tony to a
 | Account deletion (for review notes) | In the app: Account → Delete account. Also https://obscurify.ai/delete-account |
 
 Category: Productivity (secondary: Utilities). Price: free. No in-app purchases.
+Territories: exclude **United Kingdom (`GBR`)** permanently (UK Online Safety Act compliance) alongside `FRA` (until ANSSI declaration is approved) and `CHN`.
 
 ## Age rating questionnaire
 
