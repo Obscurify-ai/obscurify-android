@@ -502,10 +502,8 @@ impl App {
             let mut balance = api::get("/get_user_balance").await;
             // An account whose API keys are in use gets this phone's wallet money back first,
             // when its balance is under $1 (private::give_back_if_needed).
-            if let Ok(v) = &balance {
-                if private::give_back_if_needed(v).await {
-                    balance = api::get("/get_user_balance").await;
-                }
+            if let Ok(v) = &balance && private::give_back_if_needed(v).await {
+                balance = api::get("/get_user_balance").await;
             }
             if let Ok(v) = balance {
                 // Plus what this phone's wallet holds: still the customer's money.
