@@ -1,0 +1,1 @@
+Model search now finds models when you enter words in any order. For example, search for "glm tee" to find GLM models that run in a TEE.

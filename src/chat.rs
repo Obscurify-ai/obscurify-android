@@ -2794,7 +2794,8 @@ fn Models() -> Element {
     let uncensored = app.uncensored.read();
     let access = *app.access.read();
     let models = app.models.read();
-    let query = q.read().to_lowercase();
+    let query = q.read().trim().to_lowercase();
+    let search_words = query.split_whitespace();
     let c = *cat.read();
     let in_cat = |m: &Model, k: &str, fset: &std::collections::HashSet<&str>, fr: &[String], un: &[String]| {
         let free = m.prompt == 0.0 && m.completion == 0.0;
@@ -2846,7 +2847,19 @@ fn Models() -> Element {
     let shown: Vec<&Model> = models.iter()
         .filter(|m| !encrypted || m.e2ee)
         .filter(|m| !query.is_empty() || in_cat(m, c, &fav_set, &frontier, &uncensored))
-        .filter(|m| query.is_empty() || if !m.search_lower.is_empty() { m.search_lower.contains(&query) } else { m.name.to_lowercase().contains(&query) || m.id.to_lowercase().contains(&query) })
+        .filter(|m| {
+            if query.is_empty() {
+                return true;
+            }
+            let fallback;
+            let haystack = if m.search_lower.is_empty() {
+                fallback = format!("{} {}", m.name, m.id).to_lowercase();
+                &fallback
+            } else {
+                &m.search_lower
+            };
+            search_words.clone().all(|word| haystack.contains(word))
+        })
         .collect();
     // Only providers with models in the category (or the search) are offered; a picked provider
     // the category doesn't have stops filtering until one that has it is picked again.
