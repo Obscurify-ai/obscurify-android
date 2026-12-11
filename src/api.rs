@@ -930,7 +930,42 @@ fn chat_error(status: u16, text: &str) -> String {
     if status == 409 && v["code"] == "thread_expired" {
         return THREAD_EXPIRED.into();
     }
+    note_refusal(status, &v);
     error_text(status, &v, text)
+}
+
+/// What a request refused for want of credit or plan needs: credit added, or the plan changed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Refusal { TopUp, Upgrade }
+
+static REFUSAL: std::sync::Mutex<Option<Refusal>> = std::sync::Mutex::new(None);
+
+/// A chat request was refused: for want of credit (the server names `top_up_url`, or it is a
+/// 402 or `insufficient_quota`) or of a plan (`upgrade_url`), say so for `take_refusal`.
+/// A tool VM asking for a lease (`lease_needed`) is answered and asked again, never this.
+pub fn note_refusal(status: u16, v: &Value) {
+    let e = if v["error"].is_object() { &v["error"] } else { v };
+    if e["code"] == "lease_needed" || v["code"] == "lease_needed" {
+        return;
+    }
+    let found = if !e["upgrade_url"].is_null() {
+        Some(Refusal::Upgrade)
+    } else if !e["top_up_url"].is_null() || status == 402 || e["code"] == "insufficient_quota" {
+        Some(Refusal::TopUp)
+    } else {
+        None
+    };
+    if let Some(r) = found { note(r) }
+}
+
+/// A private session's money is gone, or a reply was cut short for it.
+pub fn note(r: Refusal) {
+    if let Ok(mut g) = REFUSAL.lock() { *g = Some(r) }
+}
+
+/// The refusal a run met, once; the screen that ends it opens (`App::out_of_credit`).
+pub fn take_refusal() -> Option<Refusal> {
+    REFUSAL.lock().ok().and_then(|mut g| g.take())
 }
 
 async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
@@ -1038,6 +1073,7 @@ async fn post_private(body: &str, headers: &[(&str, String)]) -> Option<Result<r
         }
         attempt += 1;
     }
+    note(Refusal::TopUp);
     Some(Err(crate::private::refused().await))
 }
 

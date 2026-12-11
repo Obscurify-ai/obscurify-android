@@ -479,6 +479,7 @@ impl App {
     /// timing and address (the next refresh, on opening the account screen or the app, is exact).
     /// A reply paid by the account itself (encrypted, or private chats off) refreshes as before.
     fn after_reply(mut self, cost: f64, by_account: bool) {
+        self.out_of_credit();
         if by_account || !private::on() {
             return self.refresh_balance();
         }
@@ -492,6 +493,20 @@ impl App {
             self.low_balance.set(Some(rem));
         }
         bg(async move { private::note_cost(cost).await });
+    }
+    /// A reply that failed (or was cut short) for want of credit opens the screen that ends it at
+    /// once: Add funds (the account's page on the Play app, which takes no payment itself), the
+    /// account for a plan, and Sign up for a guest. The failed message stays in the chat, with
+    /// Retry, so it can be sent again after paying. Never opens a browser.
+    fn out_of_credit(mut self) {
+        let Some(refusal) = api::take_refusal() else { return };
+        let failed = self.conv.peek().messages.last().is_some_and(|m| m.error || m.content.contains("cut short because your balance ran out"));
+        if !failed { return }
+        self.screen.set(match (api::has_session(), refusal) {
+            (false, _) => Screen::Signup,
+            (true, api::Refusal::Upgrade) => Screen::Account,
+            (true, api::Refusal::TopUp) => Screen::Funds,
+        });
     }
     /// Balance, and what the plan unlocks (the model picker lists the rest last).
     fn refresh_balance(mut self) {

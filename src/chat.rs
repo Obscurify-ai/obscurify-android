@@ -1124,6 +1124,7 @@ pub(crate) fn sound_trace(trace: &[Value]) -> Vec<Value> {
 
 /// A reply cut to what its private session had left says so.
 fn balance_ended(msg: &mut Msg) {
+    api::note(api::Refusal::TopUp);
     if !msg.content.is_empty() { msg.content.push_str("\n\n") }
     msg.content.push_str("*This reply was cut short because your balance ran out. Add funds to keep chatting.*");
 }
@@ -1276,6 +1277,7 @@ fn run_with(mut app: App, follow: Option<String>) {
         app.settings.write().model = crate::FREE_MODEL.into();
     }
     keep_offered(app);
+    api::take_refusal(); // only this run's refusal opens a screen
     let model = app.settings.peek().model.clone();
     if crate::code::active(&app, &model) {
         return crate::code::turn(app, None);
@@ -1385,6 +1387,7 @@ fn run_with(mut app: App, follow: Option<String>) {
                             cost += v["usage"]["cost"].as_f64().unwrap_or(0.0);
                             if let Some(s) = suggestion(&v) { msg.suggest = Some(s) }
                             if !v["error"].is_null() {
+                                api::note_refusal(0, &v);
                                 let e = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or("The model returned an error");
                                 // Refused as too long: compact and send again, once.
                                 if !resent && msg.content.is_empty() && crate::code::too_long(&e.to_lowercase()) {
