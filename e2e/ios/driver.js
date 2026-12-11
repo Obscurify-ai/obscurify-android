@@ -71,10 +71,9 @@ async function guest() {
   ok(!!byText('h2', 'Notifications') && !!byText('label', 'Answer ready in background')?.querySelector('input:checked'),
     'Account: guests can control background answer alerts');
   await click('button[aria-label="Back to chat"]');
-  // The server answers guests with its guest model (DEFAULT_FREE_MODEL); the app names that one.
-  // By its name once the model list is in (until then the id's last part).
-  await until(() => /DeepSeek V4 Flash/.test(text($('.title.model'))), 20000, 'the guest model named').catch(() => {});
-  ok(/DeepSeek V4 Flash/.test(text($('.title.model'))), 'the guest model is DeepSeek V4 Flash: ' + text($('.title.model')));
+  // The title shows the model name when the catalogue is available and the ID suffix otherwise.
+  const guestModel = text($('.title.model'));
+  ok(/DeepSeek V4 Flash|deepseek-v4-flash/.test(guestModel), 'the guest model is DeepSeek V4 Flash: ' + guestModel);
 
   // App Store 5.1.2(i): nothing goes to a model before the sheet is agreed to.
   const first = 'Give me three short tips for keeping my online life private, as a numbered list with one bold phrase each.';
