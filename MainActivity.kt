@@ -29,6 +29,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -54,7 +56,8 @@ typealias BuildConfig = ai.obscurify.android.BuildConfig
 
 private const val CHANNEL_WORK = "work"
 private const val CHANNEL_DONE = "done"
-private const val ACTION_STOP = "stop"
+private const val WORK_ID = 1
+private const val DONE_ID = 2
 
 private fun channels(c: Context) {
     if (Build.VERSION.SDK_INT < 26) return
@@ -80,12 +83,14 @@ class WorkService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         channels(this)
         val n = note(this, CHANNEL_WORK, "Obscurify is working", "Your answer will be here when it's ready.", true)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) else startForeground(1, n)
-        // Stopping goes through here too: Android kills an app whose service stops before it has
-        // called startForeground, which a short answer would otherwise do.
-        if (intent?.action == ACTION_STOP) {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(WORK_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(WORK_ID, n)
+            }
+        } catch (e: IllegalStateException) {
+            Log.w("Obscurify", "Couldn't keep working in the background", e)
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -106,8 +111,9 @@ class MainActivity : WryActivity() {
     private var web: WebView? = null
     private var sandbox: WebView? = null
     private var sandboxPort: WebMessagePort? = null
-    private var onScreen = false
+    private var onScreen = true
     private var working = false
+    private var askedToNotify = false
     // Back is the page's call: it closes the open screen, and only on the chat leaves the app.
     override val handleBackNavigation = false
 
@@ -135,27 +141,60 @@ class MainActivity : WryActivity() {
     }
 
     // The page is told itself: this WebView never fires visibilitychange.
-    override fun onResume() { super.onResume(); onScreen = true; visible(true) }
-    override fun onPause() { super.onPause(); onScreen = false; visible(false) }
+    override fun onResume() { super.onResume(); visible(true) }
+    override fun onPause() { super.onPause(); visible(false) }
     private fun visible(on: Boolean) { web?.post { web?.evaluateJavascript("window.obsVisible && obsVisible($on)", null) } }
 
-    /** On when an answer starts; off when it ends, saying so if the app isn't on screen. */
-    private fun setWorking(on: Boolean) {
+    override fun onStart() {
+        super.onStart()
+        onScreen = true
+        updateWorkService()
+        getSystemService(NotificationManager::class.java).cancel(DONE_ID)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        onScreen = false
+        updateWorkService()
+    }
+
+    private fun updateWorkService() {
         val service = Intent(this, WorkService::class.java)
-        if (on && !working) {
-            working = true
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+        if (working && !onScreen) {
+            // Start during the transition to the background. A plain start can be cancelled
+            // immediately if the user returns before WorkService promotes itself.
+            try {
+                startService(service)
+            } catch (e: IllegalStateException) {
+                Log.w("Obscurify", "Couldn't start background work", e)
             }
-            try { if (Build.VERSION.SDK_INT >= 26) startForegroundService(service) else startService(service) } catch (_: Exception) {}
-        } else if (!on && working) {
-            working = false
-            try { startService(service.setAction(ACTION_STOP)) } catch (_: Exception) { stopService(service) }
-            if (!onScreen) {
-                channels(this)
-                try { getSystemService(NotificationManager::class.java).notify(2, note(this, CHANNEL_DONE, "Your answer is ready", "Tap to read it.", false)) } catch (_: Exception) {}
-            }
+        } else {
+            stopService(service)
         }
+    }
+
+    private fun setWorking(on: Boolean, notifyReady: Boolean) {
+        if (on == working) return
+        working = on
+        updateWorkService()
+        if (on && notifyReady && onScreen && !askedToNotify && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            askedToNotify = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+        } else if (!on && notifyReady && !onScreen) {
+            channels(this)
+            try { getSystemService(NotificationManager::class.java).notify(DONE_ID, note(this, CHANNEL_DONE, "Your answer is ready", "Tap to read it.", false)) } catch (_: SecurityException) {}
+        }
+    }
+
+    private fun openNotificationSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= 26) {
+            channels(this)
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        }
+        startActivity(intent)
     }
 
     override fun onWebViewCreate(webView: WebView) {
@@ -171,7 +210,8 @@ class MainActivity : WryActivity() {
                 runOnUiThread { if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             }
             // A long answer keeps going with the app in the background, and says when it's ready.
-            @JavascriptInterface fun working(on: Boolean) { runOnUiThread { setWorking(on) } }
+            @JavascriptInterface fun working(on: Boolean, notifyReady: Boolean) { runOnUiThread { setWorking(on, notifyReady) } }
+            @JavascriptInterface fun notificationSettings() { runOnUiThread { openNotificationSettings() } }
             @JavascriptInterface fun copy(text: String) {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Obscurify", text))
             }

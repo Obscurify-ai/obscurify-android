@@ -123,7 +123,7 @@ node flaky-proxy.mjs & ACCOUNT=… node switches.mjs  # Tools and Code switches:
 ACCOUNT=… node parity.mjs            # guest chat and tools, Tools switch, provider filter, raw, edit, plan confirmation, delete account
 node flaky-proxy.mjs & ACCOUNT=… node outage.mjs  # lost connections wait and deliver; PAID=1 also loses a paid answer and checks it's charged once
 node flaky-proxy.mjs & ACCOUNT=… node resume.mjs  # failures keep tool work: retries, Continue, new messages, Retry only on failures, a killed app; the Copy toolbar (test APK with OBSCURIFY_API=http://127.0.0.1:8093, adb reverse tcp:8093 tcp:8093)
-node notification.mjs                # both notifications (working, answer ready) carry the logo; guest chat, leaves screenshots
+node notification.mjs                # background-only notifications and saved preferences; uses flaky-proxy.mjs
 node flaky-proxy.mjs & node math.mjs   # math in replies typeset by the bundled KaTeX; money, code and broken TeX stay text (scripted reply, test APK with OBSCURIFY_API=http://127.0.0.1:8093)
 ACCOUNT=… node files.mjs             # files: PDF, CSV, Excel, Word, PowerPoint, OpenDocument, text; refusals; a long file cut
 node guest-model.mjs                 # a guest sees the server's guest model (DeepSeek V4 Flash) in the title and beside the answer (dev server with DEFAULT_FREE_MODEL=deepseek/deepseek-v4-flash)

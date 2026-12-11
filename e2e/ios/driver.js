@@ -66,6 +66,11 @@ async function guest() {
   await until(() => $('.login'), 45000, 'the sign-in screen');
   await click('button.guest');
   await until(() => $('#composer'), 15000, 'the chat');
+  await click('.bar .icon');
+  await click('.drawer .foot .account', 'Account');
+  ok(!!byText('h2', 'Notifications') && !!byText('label', 'Answer ready in background')?.querySelector('input:checked'),
+    'Account: guests can control background answer alerts');
+  await click('button[aria-label="Back to chat"]');
   // The server answers guests with its guest model (DEFAULT_FREE_MODEL); the app names that one.
   // By its name once the model list is in (until then the id's last part).
   await until(() => /DeepSeek V4 Flash/.test(text($('.title.model'))), 20000, 'the guest model named').catch(() => {});
@@ -325,7 +330,9 @@ async function account() {
   await shot('models');
   await click('.drawer .bar .icon');
 
-  // Account (US storefront, real StoreKit on the US simulator): Add funds and Upgrade plan link out to obscurify.ai/account.
+  // The runner may not have a StoreKit storefront. Use the e2e override to exercise both branches.
+  dioxus.send({us_storefront: true});
+  await sleep(200);
   await click('.bar .icon');
   await click('.drawer .foot button');
   await until(() => $('.big'), 30000, 'Account');

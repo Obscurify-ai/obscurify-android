@@ -26,7 +26,10 @@ ok(!/not available|origin|forbidden/i.test(guestRun) && await page.locator('.run
 await sleep(1500);
 ok(await page.locator('#composer').count() === 1, 'a guest stays in the chat (no session-ended bounce)');
 await page.locator('.bar .icon').first().click();
-ok(await page.locator('.foot button', { hasText: 'Sign in' }).count() === 1, 'the drawer offers Sign in');
+await page.getByRole('button', { name: 'Account', exact: true }).click();
+await page.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
+await page.getByRole('button', { name: 'Back to chat' }).click();
+await page.getByRole('button', { name: '☰', exact: true }).click();
 ok(!(await page.locator('.foot .more .links').isVisible()) && await page.locator('.foot .legal a', { hasText: 'Privacy' }).isVisible(), 'More info starts folded; the legal line shows');
 {
   const first = page.locator('.foot .legal a').first();
@@ -42,7 +45,7 @@ await page.locator('.foot .more summary').click();
 ok(await page.locator('.foot .more .links a', { hasText: 'All tools' }).isVisible(), 'More info opens');
 {
   const [foot, drawer, acct] = await Promise.all(['.drawer .foot', '.drawer', '.foot .account'].map((s) => page.locator(s).boundingBox()));
-  ok(acct.x >= foot.x + 8 && acct.x + acct.width <= foot.x + foot.width - 8 && acct.width >= foot.width - 40, 'the footer is padded and Sign in spans it: ' + JSON.stringify({ foot, acct }));
+  ok(acct.x >= foot.x + 8 && acct.x + acct.width <= foot.x + foot.width - 8 && acct.width >= foot.width - 40, 'the footer is padded and Account spans it: ' + JSON.stringify({ foot, acct }));
 }
 const links = await page.locator('.foot a').allTextContents();
 ok(['All tools', 'All models', 'About', 'FAQ', 'Privacy', 'Terms', 'Canary', 'Support'].every((l) => links.includes(l)) && (await page.locator('.quick #tor').count()) === 1, 'drawer links: ' + links.join(', ') + ' and Tor in the quick row');

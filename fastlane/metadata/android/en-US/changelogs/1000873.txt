@@ -1,0 +1,1 @@
+Reply notifications only appear when Obscurify is in the background. Open Account to turn answer-ready alerts on or off and get to system notification settings.

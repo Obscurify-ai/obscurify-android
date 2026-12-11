@@ -322,16 +322,26 @@ pub(crate) fn open_url(url: &str) {
     #[cfg(not(target_os = "ios"))]
     js(&format!("window.android ? android.open({url:?}) : window.open({url:?})"));
 }
-/// An answer started or ended. On Android the page tells MainActivity itself (`android.working`).
-pub(crate) fn working(_on: bool) {
+/// An answer started or ended. The native app handles background execution and notifications.
+pub(crate) fn working(app: App, on: bool) {
+    let notify_ready = app.settings.peek().notify_ready;
+    #[cfg(not(target_os = "ios"))]
+    js(&format!("window.android && android.working({on}, {notify_ready})"));
     #[cfg(target_os = "ios")]
     {
-        if _on && !ios::answering() {
+        if on && !ios::answering() {
             // Says, while the app is in the background, that its tasks are still polled.
             bg(async { loop { sleep(2000).await; if !ios::answering() { break } ios::beat("dioxus") } });
         }
-        ios::working(_on)
+        ios::working(on, notify_ready)
     }
+}
+
+fn notification_settings() {
+    #[cfg(target_os = "ios")]
+    ios::notification_settings();
+    #[cfg(not(target_os = "ios"))]
+    js("window.android && android.notificationSettings()");
 }
 /// Puts what's drawn in a signal, except while the app is in the background (iOS): there the
 /// WebView is suspended, and a render waiting for it would stop every task until the app is back.
@@ -387,12 +397,14 @@ struct Settings {
     /// phone (tee.rs). Settings saved by older versions call it `verify`; it carries over.
     #[serde(default, alias = "verify")]
     encrypted: bool,
+    #[serde(default = "yes")]
+    notify_ready: bool,
 }
 
 fn yes() -> bool { true }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false } }
+    fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false, notify_ready: true } }
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -941,7 +953,8 @@ fn Root() -> Element {
             Screen::Login => rsx! { Login {} },
             Screen::Signup => rsx! { Signup {} },
             Screen::Chat => rsx! { chat::ChatView {} },
-            Screen::Account => rsx! { Account {} },
+            Screen::Account if api::has_session() => rsx! { Account {} },
+            Screen::Account => rsx! { GuestAccount {} },
             // The Play build never shows a way to pay (Play Billing rules): Funds is Account there.
             Screen::Funds if !PLAY => rsx! { Funds {} },
             Screen::Funds => rsx! { Account {} },
@@ -1436,6 +1449,58 @@ fn NamedKeys() -> Element {
 
 
 #[component]
+fn AccountHeader() -> Element {
+    let mut app = use_context::<App>();
+    rsx! {
+        div { class: "bar",
+            button { class: "icon", aria_label: "Back to chat", onclick: move |_| app.screen.set(Screen::Chat), "←" }
+            div { class: "title", "Account" }
+            div { style: "width: 46px" }
+        }
+    }
+}
+
+#[component]
+fn NotificationPreferences() -> Element {
+    let mut app = use_context::<App>();
+    rsx! {
+        div { class: "section",
+            h2 { "Notifications" }
+            div { class: "row",
+                label { class: "check grow", style: "justify-content: flex-start",
+                    input { r#type: "checkbox", checked: app.settings.read().notify_ready,
+                        onchange: move |e| {
+                            app.settings.write().notify_ready = e.checked();
+                            app.save_settings();
+                        }
+                    }
+                    "Answer ready in background"
+                }
+            }
+            div { class: "row end",
+                button { class: "bare", onclick: move |_| notification_settings(), "System notification settings" }
+            }
+        }
+    }
+}
+
+#[component]
+fn GuestAccount() -> Element {
+    let mut app = use_context::<App>();
+    rsx! {
+        div { class: "screen", "data-back": "1",
+            AccountHeader {}
+            div { class: "scroll",
+                NotificationPreferences {}
+                div { class: "row end",
+                    button { class: "go", onclick: move |_| app.screen.set(Screen::Login), "Sign in" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn Account() -> Element {
     let app = use_context::<App>();
     let tier = use_signal(|| Value::Null);
@@ -1533,12 +1598,9 @@ fn Account() -> Element {
 
     rsx! {
         div { class: "screen", "data-back": "1",
-            div { class: "bar",
-                button { class: "icon", onclick: move |_| { let mut s = app.screen; s.set(Screen::Chat) }, "←" }
-                div { class: "title", "Account" }
-                div { style: "width: 46px" }
-            }
+            AccountHeader {}
             div { class: "scroll",
+                NotificationPreferences {}
                 div { class: "section",
                     h2 { "Balance" }
                     div { class: "row",

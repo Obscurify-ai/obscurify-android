@@ -25,9 +25,9 @@ use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, Bool, NSObject, ProtocolObject};
 use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSError, NSNumber, NSObjectProtocol, NSString, NSURLIsExcludedFromBackupKey, NSURLRequest, NSURL};
+use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObjectProtocol, NSString, NSURLIsExcludedFromBackupKey, NSURLRequest, NSURL};
 use objc2_ui_kit::{
-    UIApplication, UIApplicationState, UIBackgroundTaskInvalid, UIButton, UIButtonType, UIColor, UIControlEvents, UIControlState, UIFont,
+    UIApplication, UIApplicationOpenNotificationSettingsURLString, UIApplicationState, UIBackgroundTaskInvalid, UIButton, UIButtonType, UIColor, UIControlEvents, UIControlState, UIFont,
     UILabel, UIPasteboard, UIView, UIViewAutoresizing, UIWindow,
 };
 use objc2_user_notifications::{UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound, UNUserNotificationCenter};
@@ -141,6 +141,15 @@ pub fn open(url: &str) {
     if webbrowser::open(url).is_err() { log("couldn't open a link") }
 }
 
+pub fn notification_settings() {
+    on_main(|mtm| {
+        if let Some(url) = NSURL::URLWithString(unsafe { UIApplicationOpenNotificationSettingsURLString }) {
+            // An empty options dictionary is valid for any URL.
+            unsafe { UIApplication::sharedApplication(mtm).openURL_options_completionHandler(&url, &NSDictionary::new(), None) };
+        }
+    });
+}
+
 #[cfg(feature = "e2e")]
 static E2E_US_STOREFRONT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -210,7 +219,7 @@ thread_local! {
 /// the background iOS gives it its usual half minute or so to finish (`beginBackgroundTask`). An
 /// answer that ends with the app in the background says so in a notification. (A signed-in answer
 /// the app couldn't finish is finished by the server, and the app picks it up when it's back.)
-pub fn working(on: bool) {
+pub fn working(on: bool, notify_answer: bool) {
     on_main(move |mtm| {
         let app = UIApplication::sharedApplication(mtm);
         app.setIdleTimerDisabled(on);
@@ -218,7 +227,7 @@ pub fn working(on: bool) {
             WORKING.set(true);
             BG_NOTED.store(0, Ordering::SeqCst);
             ANSWERING.store(true, Ordering::SeqCst);
-            ask_to_notify();
+            if notify_answer { ask_to_notify() }
             end_task(mtm);
             let expired = RcBlock::new(move || {
                 log("background time ran out");
@@ -233,7 +242,7 @@ pub fn working(on: bool) {
             WORKING.set(false);
             ANSWERING.store(false, Ordering::SeqCst);
             let state = app.applicationState();
-            if state != UIApplicationState::Active { notify_ready() }
+            if notify_answer && state == UIApplicationState::Background { notify_ready() }
             log(&format!("working: off (app state {})", state.0));
             continue_end(true);
             end_task(mtm);

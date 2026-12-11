@@ -922,8 +922,8 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
     first.runs.iter_mut().filter(|r| !r.done).for_each(|r| { r.done = true; r.status = "Cut off".into() });
     let mut trace: Vec<Value> = chat::sound_trace(&std::mem::take(&mut first.trace));
     app.live.set(Some(first));
-    js("document.body.dataset.working = 1; const m = document.getElementById('msgs'); if (m) { m.dataset.pin = 1; m.scrollTop = m.scrollHeight }; window.android && android.keepAwake && android.keepAwake(true); window.android && android.working && android.working(true)");
-    crate::working(true);
+    js("document.body.dataset.working = 1; const m = document.getElementById('msgs'); if (m) { m.dataset.pin = 1; m.scrollTop = m.scrollHeight }; window.android && android.keepAwake && android.keepAwake(true)");
+    crate::working(app, true);
     bg(async move {
         let (tx, mut rx) = unbounded();
         *EVENTS.lock().unwrap() = Some(tx);
@@ -1188,8 +1188,8 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
         }
         chat::forget_pending();
         app.live.set(None);
-        js("document.body.dataset.working = 0; const f = document.getElementById('follow'); if (f) f.hidden = true; window.android && android.keepAwake && android.keepAwake(false); window.android && android.working && android.working(false)");
-        crate::working(false);
+        js("document.body.dataset.working = 0; const f = document.getElementById('follow'); if (f) f.hidden = true; window.android && android.keepAwake && android.keepAwake(false)");
+        crate::working(app, false);
         chat::save_chat(app);
         app.after_reply(t.spent - spent_before, false);
     });

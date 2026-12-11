@@ -1290,8 +1290,8 @@ fn run_with(mut app: App, follow: Option<String>) {
     });
     app.stop.set(false);
     app.live.set(Some(Msg { role: "assistant".into(), model: model.clone(), ..Default::default() }));
-    js("document.body.dataset.working = 1; const m = document.getElementById('msgs'); if (m) { m.dataset.pin = 1; m.scrollTop = m.scrollHeight }; window.android && android.working && android.working(true)");
-    crate::working(true);
+    js("document.body.dataset.working = 1; const m = document.getElementById('msgs'); if (m) { m.dataset.pin = 1; m.scrollTop = m.scrollHeight }");
+    crate::working(app, true);
     bg(async move {
         let stop = || *app.stop.peek();
         let context = app.models.peek().iter().find(|m| m.id == model).map(|m| m.context).filter(|c| *c > 0).unwrap_or(crate::code::DEFAULT_CONTEXT);
@@ -1435,8 +1435,8 @@ fn run_with(mut app: App, follow: Option<String>) {
             app.conv.write().messages.push(msg);
         }
         app.live.set(None);
-        js("document.body.dataset.working = 0; const f = document.getElementById('follow'); if (f) f.hidden = true; window.android && android.working && android.working(false)");
-        crate::working(false);
+        js("document.body.dataset.working = 0; const f = document.getElementById('follow'); if (f) f.hidden = true");
+        crate::working(app, false);
         save(app);
         forget_pending();
         if let Some((receipt, route, raw, sealed)) = checked {
@@ -2569,7 +2569,7 @@ fn Drawer() -> Element {
                     }
                     crate::UsageBars {}
                 } else {
-                    button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Login) }, span { "Sign in" } }
+                    button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Account) }, span { "Account" } }
                 }
                 // GitHub, X and Reddit above More info; API docs on the bottom line to save a row.
                 // Not in the Play build: those pages sell plans and list uncensored models,
