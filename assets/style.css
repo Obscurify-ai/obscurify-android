@@ -46,8 +46,8 @@ a { color: var(--g); text-decoration: none; }
 /* chat */
 #msgs { flex: 1; overflow-y: auto; padding: 12px 14px 4px; overscroll-behavior: contain; }
 .msg { margin: 0 0 14px; max-width: 100%; overflow-wrap: break-word; contain: layout style; }
-.msg.user { margin-left: 15%; padding: 10px 12px; border: 1px solid var(--l); border-radius: 12px; white-space: pre-wrap; }
-.msg.assistant { border-left: 2px solid var(--g); padding-left: 12px; }
+.msg.user { margin-left: 15%; padding: 10px 12px; border: 1px solid var(--l); border-right: 2px solid var(--g); border-radius: 12px; white-space: pre-wrap; }
+.msg.assistant { padding: 0; }
 .msg.err { border-left: 2px solid var(--e); padding-left: 12px; }
 .report { margin-top: 8px; padding: 12px; border: 1px solid var(--l); border-radius: 12px; }
 .report p { margin: 0; }

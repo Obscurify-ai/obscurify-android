@@ -1,0 +1,1 @@
+Your messages now carry the green line, and answers use the full width of the chat with even margins.
