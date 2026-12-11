@@ -57,8 +57,11 @@ const balance = await page.locator('.big').textContent();
 ok(parseFloat(balance.slice(1)) > 0, 'balance after redeeming: ' + balance);
 
 // 3. Account page: plan, API key, transactions.
-await page.getByText('Show API key').click();
-ok((await page.locator('.mono', { hasText: 'sk-obs1_' }).textContent({ timeout: 15000 })).includes('sk-obs1_'), 'API key shown');
+ok(await page.getByText(/Show API key|Replace key/).count() === 0, 'no Show or Replace for API keys');
+await page.locator('#new-key-name').fill('App test');
+await page.locator('#new-key').click();
+ok((await page.locator('#new-api-key .mono').textContent({ timeout: 15000 })).includes('sk-obs1_'), 'New API key shown once');
+await page.locator('#new-api-key').getByText('Done').click();
 ok(await page.getByText('Pay as you go', { exact: false }).count() > 0, 'plans listed');
 await page.locator('.history .seg button', { hasText: 'All' }).click();
 await page.locator('.history').getByText('Deposit', { exact: true }).first().waitFor({ timeout: 15000 });

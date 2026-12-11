@@ -1,5 +1,6 @@
-// Named API keys on the phone's Account screen (main.rs NamedKeys): New API key shows the key
-// once, it works, Revoke stops that key and leaves the Default key working.
+// API keys on the phone's Account screen (main.rs NamedKeys): no key is shown except once, when
+// New API key makes it; it works; Revoke stops that key and leaves the Default key working.
+// The Default row has no Revoke.
 //   OBSCURIFY_API=http://127.0.0.1:8232 DEVTOOLS=1 ./build.sh x86_64 && adb install -r target/obscurify.apk
 //   adb root; adb reverse tcp:8232 tcp:8232
 //   UPSTREAM_PORT=8097 node api-keys.mjs
@@ -37,26 +38,35 @@ try {
   await page.locator('.drawer .foot .account').click();
   await page.locator('#api-keys').scrollIntoViewIfNeeded();
   ok(await page.locator('#new-key').isDisabled(), 'New API key waits for a name');
+  ok(await page.getByText(/Show API key|Replace key/).count() === 0, 'no Show or Replace');
+  ok((await page.locator('.api-key-name').first().textContent()) === 'Default', 'the Default key is a row');
+  ok(await page.locator('.api-key').first().getByText('Revoke…').count() === 0, '  with no Revoke');
+  ok(!(await page.locator('#api-keys').textContent()).includes(def.slice(14)), '  masked');
+  shot('api-keys-list');
 
   await page.locator('#new-key-name').fill('Phone test');
   await page.locator('#new-key').click();
   await page.locator('#new-api-key').waitFor({ timeout: 20000 });
   const key = (await page.locator('#new-api-key .mono').textContent()).trim();
   ok(/^sk-obs1_/.test(key) && key !== def, 'New API key shows a new key');
-  ok(/isn.t shown again/.test(await page.locator('#new-api-key p').textContent()), '  once');
+  ok(/isn.t shown again/.test(await page.locator('#new-api-key p').first().textContent()), '  once');
   ok(await works(key), '  and it works');
   await page.locator('#api-keys').scrollIntoViewIfNeeded();
   shot('api-keys-new');
   await page.locator('#new-api-key').getByText('Done').click();
   await page.locator('.api-key').first().waitFor();
-  ok((await page.locator('.api-key-name').first().textContent()) === 'Phone test', 'it is listed by name');
+  ok((await page.locator('.api-key-name').nth(1).textContent()) === 'Phone test', 'it is listed by name');
   ok(!(await page.locator('#api-keys').textContent()).includes(key.slice(14)), '  masked');
 
-  await page.locator('.api-key').getByText('Revoke…').click();
-  await page.locator('.api-key').getByText('Revoke key').click();
-  await page.waitForFunction(() => !document.querySelector('.api-key'), null, { timeout: 20000 });
+  const named = page.locator('.api-key', { hasText: 'Phone test' });
+  await named.getByText('Revoke…').click();
+  await named.getByText('Revoke key').click();
+  await page.waitForFunction(() => document.querySelectorAll('.api-key').length === 1, null, { timeout: 20000 });
   ok(!(await works(key)), 'Revoke stops that key');
   ok(await works(def), '  and the Default key still works');
+
+  await page.locator('#api-keys').scrollIntoViewIfNeeded();
+  shot('api-keys-after-revoke');
   console.log('\nall API key checks passed');
 } catch (e) {
   console.error(e.message);

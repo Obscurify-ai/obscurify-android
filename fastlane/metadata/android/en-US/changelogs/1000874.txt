@@ -1,0 +1,1 @@
+API keys in Account are simpler: New API key makes a key and shows it once, and Revoke stops a named key. There is no Show API key or Replace key any more.

@@ -1340,7 +1340,6 @@ fn NamedKeys() -> Element {
     let mut limits = use_signal(|| false);
     let mut limiting = use_signal(|| None::<(String, String)>);
     let mut busy = use_signal(|| false);
-    let mut default_key = use_signal(|| None::<Value>);
     let mut held = use_signal(|| 0.0);
     let load = move || bg(async move {
         if let Ok(v) = api::get("/web/api_keys").await {
@@ -1348,8 +1347,7 @@ fn NamedKeys() -> Element {
             let all = v["api_keys"].as_array().cloned().unwrap_or_default();
             // This phone's wallet takes its money with the Default key; what it holds isn't used yet.
             held.set(held_in(&private::spending().await));
-            default_key.set(all.iter().find(|k| k["kind"] == "default").cloned());
-            keys.set(all.into_iter().filter(|k| k["kind"] != "default").collect());
+            keys.set(all);
         }
     });
     use_hook(load);
@@ -1373,7 +1371,10 @@ fn NamedKeys() -> Element {
         revoking.set(None);
         bg(async move {
             match api::post(&format!("/web/api_keys/{id}/revoke"), json!({})).await {
-                Ok(_) => { app.say("Key revoked; your other keys keep working"); load() }
+                Ok(_) => {
+                    app.say("Key revoked; your other keys keep working");
+                    load();
+                }
                 Err(e) => app.say(e),
             }
         })
@@ -1388,17 +1389,19 @@ fn NamedKeys() -> Element {
             }
         })
     };
-    let list: Vec<(String, String, String, String)> = keys.read().iter().map(|k| (
-        k["id"].as_str().unwrap_or_default().to_string(),
-        k["name"].as_str().unwrap_or_default().to_string(),
-        k["masked_key"].as_str().unwrap_or_default().to_string(),
-        key_facts(k, 0.0),
-    )).collect();
+    // The Default key first, as the server lists it: this phone's wallet holds some of its "used".
+    let list: Vec<(String, String, String, String, bool)> = keys.read().iter().map(|k| {
+        let default = k["kind"] == "default";
+        (
+            k["id"].as_str().unwrap_or_default().to_string(),
+            k["name"].as_str().unwrap_or_default().to_string(),
+            k["masked_key"].as_str().unwrap_or_default().to_string(),
+            key_facts(k, if default { *held.read() } else { 0.0 }),
+            default,
+        )
+    }).collect();
     rsx! {
-        if let Some(d) = default_key.read().as_ref() {
-            p { class: "muted", id: "default-key-facts", style: "font-size: 12px; margin: 4px 0 8px", "Default key: {key_facts(d, *held.read())}" }
-        }
-        for (id, key_name, masked, facts) in list {
+        for (id, key_name, masked, facts, default) in list {
             div { class: "api-key", key: "{id}",
                 div { class: "row",
                     div { class: "grow",
@@ -1406,7 +1409,7 @@ fn NamedKeys() -> Element {
                         div { class: "mono muted", style: "font-size: 12px", "{masked}" }
                         div { class: "muted api-key-facts", style: "font-size: 12px", "{facts}" }
                     }
-                    if revoking.read().as_deref() != Some(id.as_str()) {
+                    if !default && revoking.read().as_deref() != Some(id.as_str()) {
                         button { class: "bare", onclick: { let id = id.clone(); move |_| revoking.set(Some(id.clone())) }, "Revoke…" }
                     }
                 }
@@ -1417,7 +1420,7 @@ fn NamedKeys() -> Element {
                             oninput: { let id = id.clone(); move |e| limiting.set(Some((id.clone(), e.value()))) } }
                         button { class: "go", id: "key-limit-save", onclick: move |_| set_limit(), "Save" }
                     }
-                } else if limits() || facts.contains(" limit this month") {
+                } else if !default && (limits() || facts.contains(" limit this month")) {
                     button { class: "bare key-limit", style: "padding-left: 0", onclick: { let id = id.clone(); move |_| limiting.set(Some((id.clone(), String::new()))) }, "Monthly limit…" }
                 }
                 if revoking.read().as_deref() == Some(id.as_str()) {
@@ -1510,7 +1513,6 @@ fn Account() -> Element {
     // What this phone's wallet holds: counted as used by the server, not used yet.
     let mine = use_signal(|| Value::Null);
     let mut refill = use_signal(|| Value::Null);
-    let mut key = use_signal(|| None::<String>);
     let mut new_number = use_signal(|| None::<String>);
     let mut words_saved = use_signal(|| false);
     // From "Enable encrypted sync?": open with a new code to save and convert.
@@ -1805,30 +1807,11 @@ fn Account() -> Element {
                 sync::SyncSection {}
                 div { class: "section", id: "api-keys",
                     h2 { "API keys" }
-                    if let Some(k) = key.read().clone() {
-                        div { class: "mono", id: "api-key", style: "font-size: 13px; word-break: break-all", title: "Tap to copy",
-                            onclick: { let k = k.clone(); move |_| app.copy(&k, "API key") }, "{k}" }
-                        p { class: "muted tap-hint", "Tap the key to copy it." }
-                    } else {
-                        button { onclick: move |_| bg(async move {
-                            match api::post("/tokens", json!({})).await { Ok(v) => key.set(v["token"].as_str().map(String::from)), Err(e) => app.say(e) }
-                        }), "Show API key" }
-                    }
+                    NamedKeys {}
                     p { class: "muted", style: "margin-top: 8px",
-                        "Requests with this key are tied to your account. To make API and agent requests unlinkable, like the chat, run the private-sessions proxy and point your tools at it. "
+                        "Requests with these keys are tied to your account. To make API and agent requests unlinkable, like the chat, run the private-sessions proxy and point your tools at it. "
                         a { onclick: move |_| open_url(&format!("{}/tutorials/private_sessions", api::BASE)), "Set it up" }
                     }
-                    if *confirm.read() == Some("key") {
-                        div { class: "row",
-                            button { class: "danger", onclick: move |_| { confirm.set(None); bg(async move {
-                                match api::post("/tokens/rotate", json!({})).await { Ok(v) => { key.set(v["token"].as_str().map(String::from)); app.say("New key made; the old one stopped working") } Err(e) => app.say(e) }
-                            }) }, "Replace key" }
-                            button { class: "bare", onclick: move |_| confirm.set(None), "Cancel" }
-                        }
-                    } else {
-                        button { class: "bare", style: "padding-left: 0", onclick: move |_| confirm.set(Some("key")), "Replace key…" }
-                    }
-                    NamedKeys {}
                 }
                 if let Some(link) = referral.read()["referral_link"].as_str().filter(|_| !PLAY).map(String::from) {
                     div { class: "section",
