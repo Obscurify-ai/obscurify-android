@@ -116,6 +116,7 @@ node card.mjs                     # image picker and a vision model; Stripe test
 adb reverse tcp:8241 tcp:8241 && node plan-checkout.mjs  # Upgrade with nothing on the balance: straight to paying for the plan, method and term changes, BTC payment switches it on
 ACCOUNT=… PLAN=casual node plans.mjs  # models the plan can use first, the rest under "Upgrade to use"
 adb reverse tcp:8099 tcp:8099 && DB=… [CATALOG=…] node plan-offers.mjs  # the Account screen lists this account's plans (asked with its key) and buying one charges exactly the price shown
+adb reverse tcp:8099 tcp:8099 && DB=… node plan-downgrade.mjs  # moving down a plan keeps the current one until the month paid for ends, nothing charged or refunded; the screen says when it changes and Keep takes it back
 UPSTREAM_PORT=… DB=… node plan-bought.mjs  # a plan bought in the app opens its models in the very next private chat, no restart (test APK with OBSCURIFY_API=http://127.0.0.1:8232)
 ACCOUNT=… node agent.mjs             # Long runs, compaction, errors back to the model, background work (scripted replies, through flaky-proxy.mjs)
 ACCOUNT=… node code.mjs              # Code Mode: Python, a chart, a paid tool, a page full screen, the sandbox sealed off

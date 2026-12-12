@@ -1597,11 +1597,17 @@ fn Account() -> Element {
     };
     // The server works out what the change charges now, or that the balance doesn't cover it.
     let mut charged = use_signal(|| 0.0);
+    // A move down waits for the month paid for: when it would take over (RFC3339).
+    let mut plan_waits = use_signal(|| None::<String>);
     let ask = move |t: String| {
         let plan_id = listed(&t)["plan_id"].clone();
         bg(async move {
             match api::call("POST", "/change_tier", Some(json!({"tier": t, "payment_method": "balance", "plan_id": plan_id, "preview": true}))).await {
-                Ok(v) => { charged.set(v["charged"].as_f64().unwrap_or(0.0)); plan_ask.set(Some(t)) }
+                Ok(v) => {
+                    charged.set(v["charged"].as_f64().unwrap_or(0.0));
+                    plan_waits.set(v["switches_at"].as_str().map(str::to_string));
+                    plan_ask.set(Some(t))
+                }
                 Err(e) if api::status_of(&e).0 == 402 => buy_plan(&t),
                 Err(e) => app.say(api::msg(e)),
             }
@@ -1663,7 +1669,15 @@ fn Account() -> Element {
                                 p { class: "muted", "{label}: {usd(t[key][\"used\"].as_f64().unwrap_or(0.0))} of {usd(t[key][\"limit\"].as_f64().unwrap_or(0.0))} of it" }
                             }
                         }
-                        if let Some(d) = t["next_charge_date"].as_str() { p { class: "muted", "Renews {d.get(..10).unwrap_or(d)} from your balance" } }
+                        if let Some(at) = t["switches_at"].as_str() {
+                            // A cheaper plan chosen this month takes over when the month paid for ends.
+                            div { class: "row", style: "border: 0",
+                                p { class: "muted grow", "Changes to {t[\"switches_to_name\"].as_str().unwrap_or(\"Pay As You Go\")} on {at.get(..10).unwrap_or(at)}" }
+                                if !PLAY {
+                                    button { onclick: { let keep = current.clone(); move |_| change_tier(keep.clone()) }, "Keep {t[\"plan_name\"].as_str().unwrap_or(\"plan\")}" }
+                                }
+                            }
+                        } else if let Some(d) = t["next_charge_date"].as_str() { p { class: "muted", "Renews {d.get(..10).unwrap_or(d)} from your balance" } }
                         p { class: "muted", "Tokens this period: {t[\"input_tokens_used\"]} in, {t[\"output_tokens_used\"]} out" }
                     }
                     if web_upgrade {
@@ -1721,7 +1735,11 @@ fn Account() -> Element {
                                     else { button { onclick: { let i = id.clone(); move |_| ask(i.clone()) }, if up { "Upgrade" } else { "Switch" } } }
                                 }
                                 if asking {
-                                    p { class: "muted", if cost > 0.0 { "Pay {usd(cost)} from your balance ({usd(bal)}) for {name}? It renews monthly while your balance covers it." } else { "Switch to {name}? Your current plan ends now." } }
+                                    p { class: "muted",
+                                        if let Some(at) = plan_waits.read().as_deref() { "Switch to {name} on {at.get(..10).unwrap_or(at)}? You keep your plan until then. Nothing is charged or refunded." }
+                                        else if cost > 0.0 { "Pay {usd(cost)} from your balance ({usd(bal)}) for {name}? It renews monthly while your balance covers it." }
+                                        else { "Switch to {name}? Your current plan ends now." }
+                                    }
                                     div { class: "row", style: "border: 0",
                                         button { class: "go", onclick: move |_| { plan_ask.set(None); change_tier(pay.clone()) }, if cost > 0.0 { "Pay {usd(cost)}" } else { "Switch" } }
                                         button { class: "bare", onclick: move |_| plan_ask.set(None), "Cancel" }
