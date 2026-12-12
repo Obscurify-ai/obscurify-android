@@ -1,0 +1,1 @@
+When a reply can't be sent for lack of credit, your Account opens at once and your message stays in the chat to send again.
