@@ -1685,7 +1685,15 @@ fn glob(id: &str, pat: &str) -> bool {
 }
 
 fn per_million(m: &Model) -> String {
-    let price = if m.prompt == 0.0 && m.completion == 0.0 { "Free".into() } else { format!("{} / {} per 1M tokens", usd(m.prompt * 1e6), usd(m.completion * 1e6)) };
+    let price = if m.free {
+        "Free".into()
+    } else if m.request > 0.0 && m.prompt == 0.0 && m.completion == 0.0 {
+        format!("{} per request", usd(m.request))
+    } else {
+        let mut price = format!("{} / {} per 1M tokens", usd(m.prompt * 1e6), usd(m.completion * 1e6));
+        if m.request > 0.0 { price.push_str(&format!(" + {} per request", usd(m.request))); }
+        price
+    };
     let price = if m.context >= 1000 { format!("{price} · {}k context", m.context / 1000) } else { price };
     if m.tools { price } else { format!("{price} · no tools") }
 }
@@ -2801,11 +2809,11 @@ fn Models() -> Element {
     let search_words = query.split_whitespace();
     let c = *cat.read();
     let in_cat = |m: &Model, k: &str, fset: &std::collections::HashSet<&str>, fr: &[String], un: &[String]| {
-        let free = m.prompt == 0.0 && m.completion == 0.0;
+        let free = m.free;
         match k {
             "Favorites" => fset.contains(m.id.as_str()),
             "Free" => free,
-            "Cheap" => free || (m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
+            "Cheap" => free || (m.request == 0.0 && m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
             "Reasoning" => REASONING.iter().any(|p| glob(&m.id, p)),
             "Uncensored" => un.iter().any(|p| glob(&m.id, p)),
             "Frontier" => fr.iter().any(|p| glob(&m.id, p)),
@@ -2825,11 +2833,11 @@ fn Models() -> Element {
         let ms_all = app.models.read();
         let mut out: Vec<(&'static str, bool)> = CATEGORIES.iter().filter(|&&k| !PLAY || !matches!(k, "Uncensored" | "Roleplay")).filter_map(|&k| {
             let free_or = |m: &Model, k: &str| {
-                let free = m.prompt == 0.0 && m.completion == 0.0;
+                let free = m.free;
                 match k {
                     "Favorites" => fset.contains(m.id.as_str()),
                     "Free" => free,
-                    "Cheap" => free || (m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
+                    "Cheap" => free || (m.request == 0.0 && m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
                     "Reasoning" => REASONING.iter().any(|p| glob(&m.id, p)),
                     "Uncensored" => un.iter().any(|p| glob(&m.id, p)),
                     "Frontier" => fr.iter().any(|p| glob(&m.id, p)),

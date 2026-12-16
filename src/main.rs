@@ -408,7 +408,7 @@ impl Default for Settings {
 }
 
 #[derive(Clone, PartialEq, Default)]
-struct Model { id: String, name: String, prompt: f64, completion: f64, tools: bool, context: u64, categories: Vec<String>, e2ee: bool, created: i64, images: bool, available: bool, search_lower: String, provider_name: String }
+struct Model { id: String, name: String, prompt: f64, completion: f64, request: f64, free: bool, tools: bool, context: u64, categories: Vec<String>, e2ee: bool, created: i64, images: bool, available: bool, search_lower: String, provider_name: String }
 
 /// What the account's plan lets it chat with, from `/account_tier`.
 #[derive(Clone, Copy, PartialEq)]
@@ -441,6 +441,9 @@ struct App {
     /// The plan payments already seen to have switched their plan on.
     plans_seen: Signal<Option<Vec<String>>>,
     balance: Signal<Option<f64>>,
+    /// The plan's included usage left: not part of the balance shown, but a chat spends it,
+    /// so the low-balance warning counts it.
+    plan_left: Signal<f64>,
     low_balance: Signal<Option<f64>>,
     low_dismissed: Signal<bool>,
     /// `/account_tier`, as last read (usage bars in the menu).
@@ -499,7 +502,7 @@ impl App {
         let now = *self.balance.peek();
         let next = now.map(|b| (b - cost).max(0.0));
         self.balance.set(next);
-        if let Some(rem) = next
+        if let Some(rem) = next.map(|b| b + *self.plan_left.peek())
             && rem < 0.25
         {
             self.low_balance.set(Some(rem));
@@ -535,11 +538,14 @@ impl App {
             if let Ok(v) = balance {
                 // Plus what this phone's wallet holds: still the customer's money.
                 let held = private::spending().await["prepaid_millicents"].as_i64().unwrap_or(0) as f64 / 100_000.0;
+                // Show unused included usage separately under Plan, as on the website.
+                self.balance.set(v["balance"].as_f64().map(|b| b + held));
+                // The low-balance warning still counts it: it is money a chat can spend.
                 let spendable = v["spendable_balance"]
                     .as_f64()
                     .or_else(|| v["balance"].as_f64())
                     .map(|b| b + held);
-                self.balance.set(spendable);
+                self.plan_left.set((v["spendable_balance"].as_f64().unwrap_or(0.0) - v["balance"].as_f64().unwrap_or(0.0)).max(0.0));
                 let threshold = v["low_balance_threshold"].as_f64().unwrap_or(0.25);
                 let server_low = v["low_balance"].as_bool().unwrap_or(false)
                     || api::take_low_balance_header().is_some();
@@ -582,6 +588,7 @@ impl App {
         self.convs.set(vec![]);
         self.conv.set(Conv::new());
         self.balance.set(None);
+        self.plan_left.set(0.0);
         self.low_balance.set(None);
         self.low_dismissed.set(false);
         self.plan.set(Value::Null);
@@ -742,6 +749,7 @@ fn Root() -> Element {
             plans_seen: Signal::new(None),
             top_up_seen: Signal::new(None),
             balance: Signal::new(None),
+            plan_left: Signal::new(0.0),
             low_balance: Signal::new(None),
             low_dismissed: Signal::new(false),
             plan: Signal::new(Value::Null),
@@ -776,6 +784,11 @@ fn Root() -> Element {
                 Model {
                     id,
                     name,
+                    request: m["pricing"]["request"].as_f64().unwrap_or_default(),
+                    free: m["is_free"].as_bool().unwrap_or_else(|| {
+                        ["prompt", "completion", "request", "image"].iter()
+                            .all(|key| m["pricing"][*key].as_f64().unwrap_or_default() == 0.0)
+                    }),
                     prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
                     completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
                     tools: m["tools"].as_bool().unwrap_or(true),
