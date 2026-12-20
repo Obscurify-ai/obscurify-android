@@ -155,7 +155,7 @@ try {
   // opening it asks the server about no private session, and no chat's reply was followed by a
   // request from the account (they would tie the two together by time and address).
   const firstChat = seen.findIndex((r) => bearer(r).startsWith('sk-unl1_'));
-  const own = seen.slice(firstChat).filter((r) => /^\/(get_user_balance|account_tier|code_mode|api\/mirrors)/.test(r.path));
+  const own = seen.slice(firstChat).filter((r) => /^\/(get_user_balance|account_tier|code_mode)/.test(r.path));
   ok(own.length === 0, 'no request from the account after the chats: ' + own.map((r) => r.path).join(' '));
   const accountBalance = Number(sql(`SELECT balance FROM users WHERE id = '${userId}'`));
   const seenBefore = seen.length;

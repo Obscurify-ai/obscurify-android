@@ -528,7 +528,6 @@ impl App {
         if !api::has_session() { return }
         bg(async move {
             code::load(self).await;
-            api::refresh_mirrors().await;
             let mut balance = api::get("/get_user_balance").await;
             // An account whose API keys are in use gets this phone's wallet money back first,
             // when its balance is under $1 (private::give_back_if_needed).

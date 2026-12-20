@@ -203,7 +203,6 @@ Runs: https://github.com/Obscurify-ai/obscurify-android/actions/runs/45132255600
 | Lost connection: waits and carries on | Same code | iOS uses the page's `online` event; not driven |
 | Answer picked up after the app was killed (server-held) | Works | Device: after Stop on the banner iOS suspended the app mid-answer; on return the whole answer came from the server (2026-11-26) |
 | Compaction of long chats, agent runs (100 steps) | Same code | Not driven on iOS |
-| Mirrors when the server is unreachable | Same code | Not driven on iOS |
 | Links open in the browser | Device | `webbrowser` → Safari; needs a device |
 | Keyboard, safe areas, screen staying on | Device | Simulator screenshots show the safe areas right; the keyboard and idle timer need a device |
 | Back | Different | No system Back on iOS; every screen has its own ← |

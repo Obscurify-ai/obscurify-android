@@ -3,7 +3,7 @@
 //! Chats and favorites are encrypted here with a key from the account number's seed (private.rs)
 //! before they leave the phone. The server (`/sync/v1`, see the website's src/api/sync.rs) gets
 //! a token made from the same seed and blobs it can't open, under ids it can't tell apart, with
-//! no cookie, over the same route as every other request (Tor, mirrors).
+//! no cookie, over the same route as every other request (including Tor).
 //!
 //! The record format, keys and merge rules are the website's (static/js/chat/chat-sync.js,
 //! "FORMAT"): a synced chat is the web's conversation object. This app keeps chats in its own

@@ -94,8 +94,9 @@ pub fn set_kind(kind: &str) { store::save(KIND_FILE, &Some(kind.to_string())) }
 /// A new account code (96 random bits), made on the phone (the server never learns it).
 pub fn new_code() -> String { unlinkable_inference::seed::new_account_code() }
 
-/// Where requests go changed (Tor on or off, a mirror): the manager connects again on its next
+/// Where requests go changed (Tor on or off): the manager connects again on its next
 /// use, to the new address and with a client made for it (its state is saved after every call).
+#[cfg(feature = "tor")]
 pub fn reset() {
     if let Ok(mut s) = state().try_lock() {
         *s = None;
