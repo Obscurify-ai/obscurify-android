@@ -1,0 +1,1 @@
+Removed the 20-model limit on favorite models. You can now favorite as many models as you want.

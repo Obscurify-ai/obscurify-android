@@ -130,11 +130,19 @@ await page.locator('.toggles.providers .chip', { hasText: prov }).first().click(
 await sleep(300);
 ok((await names()).every((n) => n.startsWith(prov)), 'a provider narrows the favorites: ' + (await names()).join(', '));
 
-// Twenty favorites: held at the bottom edge, the list scrolls and the row lands last.
+// Over twenty favorites: starring past 20 works, and held at the bottom edge the list scrolls.
 const all = JSON.parse(await page.evaluate(async (u) => (await (await fetch(u)).text()), process.env.API_MODELS || 'http://127.0.0.1:8242/v1/models').catch(async () => await (await fetch(process.env.API_MODELS || 'http://127.0.0.1:8242/v1/models')).text())).data.filter((m) => !m.decisions);
-const many = all.slice(0, 20).map((m) => m.id);
-await seed(many);
+const twenty = all.slice(0, 20).map((m) => m.id);
+const extra = all[20];
+await seed(twenty);
 ok((await names()).length === 20, 'twenty listed');
+await page.locator('input.search').fill(extra.id);
+await page.locator('.drawer .pick .star').first().click();
+await sleep(400);
+await page.locator('input.search').fill('');
+await page.locator('.toggles:not(.providers) .chip', { hasText: /^Favorites$/ }).click();
+const many = [...twenty, extra.id];
+ok(saved().join() === many.join() && (await names()).length === 21, 'starring past 20 adds a 21st favorite: ' + saved().length);
 {
   const list = await page.locator('.drawer .scroll').boundingBox();
   const h = await page.locator('.drawer .handle').first().boundingBox();
@@ -148,7 +156,7 @@ ok((await names()).length === 20, 'twenty listed');
   ev('UP', list.y + list.height - 25);
   await sleep(600);
   const after = saved();
-  ok(after.join() === [...many.slice(1), many[0]].join(), 'a long list scrolls while dragging: lands at ' + (after.indexOf(many[0]) + 1) + ' of 20');
+  ok(after.join() === [...many.slice(1), many[0]].join(), 'a long list scrolls while dragging: lands at ' + (after.indexOf(many[0]) + 1) + ' of ' + many.length);
 }
 await seed(ids);
 await page.locator('.bar .icon', { hasText: '←' }).click();

@@ -2961,7 +2961,7 @@ fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[
             button { class: "bare star", style: if fav { "color: var(--g)" } else { "" },
                 onclick: { let id = m.id.clone(); move |_| {
                     let mut s = app.settings.write();
-                    if let Some(i) = s.favorites.iter().position(|f| f == &id) { s.favorites.remove(i); } else if s.favorites.len() < 20 { s.favorites.push(id.clone()) }
+                    if let Some(i) = s.favorites.iter().position(|f| f == &id) { s.favorites.remove(i); } else { s.favorites.push(id.clone()) }
                     drop(s);
                     app.save_settings();
                 } }, if fav { "★" } else { "☆" } }
