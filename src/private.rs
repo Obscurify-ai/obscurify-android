@@ -17,7 +17,7 @@
 
 use crate::{api, store};
 use serde_json::{json, Value};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::OnceLock;
 use unlinkable_inference::manager::Manager;
 use unlinkable_inference::seed::{account_keys, normalize_credential, AccountKeys, Credential, Seed};
 
@@ -36,24 +36,7 @@ fn state() -> &'static tokio::sync::Mutex<Option<Manager>> {
 /// funding at once): about when it goes on (Unix seconds). The chat screen shows it above the
 /// composer.
 pub static REFILLING: dioxus::prelude::GlobalSignal<Option<u64>> = dioxus::prelude::Signal::global(|| None);
-
-/// Stop was pressed while a chat waited for the wallet: the wait ends and nothing is sent.
-static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const STOPPED_TEXT: &str = "Stopped before it was sent.";
-
-/// Stop pressed: a chat waiting for the wallet gives up, and isn't sent later.
-pub fn cancel_wait() { CANCEL.store(true, std::sync::atomic::Ordering::SeqCst) }
-
-/// The last wait ended because Stop was pressed (asked once).
-pub fn stopped() -> bool { STOPPED.swap(false, std::sync::atomic::Ordering::SeqCst) }
-
-pub const STOPPED_ERROR: &str = STOPPED_TEXT;
-
-/// The chat whose requests are being made: each chat gets its own session.
-static CHAT: StdMutex<String> = StdMutex::new(String::new());
-
-pub fn set_chat(id: &str) { *CHAT.lock().unwrap() = id.to_string() }
+static REFILL_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// On: there is a seed from signing in on this phone.
 pub fn on() -> bool { store::load::<Option<String>>(SEED_FILE).is_some() }
@@ -217,16 +200,15 @@ pub const NOT_STARTED: &str = "A private session could not be started, so nothin
 const USED_UP: &str = "Your balance is used up, so nothing was sent. Add funds, or pick a free model.";
 const ALL_USED_UP: &str = "Your balance and this month's free usage are used up, so nothing was sent. Add funds to keep chatting.";
 
-/// The session secret to send for the current chat, opening a session. `Ok(None)`: private
-/// sessions aren't on here (signed in without the number); use the signed-in session. `Err`:
-/// they are on and none could be had, so the request is not sent at all: never through the
-/// account instead. The manager funds the session from the account at once when the wallet
-/// can't.
-pub async fn secret() -> Result<Option<String>, String> { secret_for(None).await }
-
-/// `secret`, for chat `chat` (default: the chat whose requests are being made, `set_chat`): an
-/// encrypted reply's receipt is fetched on its own chat's session whichever chat is open by then.
+/// The session secret to send for chat `chat`, opening a session. `Ok(None)`: private sessions
+/// aren't on here (signed in without the number); use the signed-in session. `Err`: they are on
+/// and none could be had, so the request is not sent at all: never through the account instead.
 pub async fn secret_for(chat: Option<&str>) -> Result<Option<String>, String> {
+    secret_for_until(chat, &|| false).await
+}
+
+/// `secret_for`, stopping the refill wait early when `stop()` turns true.
+pub async fn secret_for_until(chat: Option<&str>, stop: &(dyn Fn() -> bool + Sync)) -> Result<Option<String>, String> {
     if !on() || !api::has_session() {
         return Ok(None);
     }
@@ -234,10 +216,13 @@ pub async fn secret_for(chat: Option<&str>) -> Result<Option<String>, String> {
         if let Some(s) = open(chat).await? {
             return Ok(Some(s));
         }
+        if stop() {
+            return Err("Stopped before it was sent.".into());
+        }
         // No money and no free-model pass, here or in the account.
-        if !hold().await {
-            if stopped() {
-                return Err(STOPPED_TEXT.into());
+        if !hold(stop).await {
+            if stop() {
+                return Err("Stopped before it was sent.".into());
             }
             return Err(limit_note().await.unwrap_or_else(|| ALL_USED_UP.into()));
         }
@@ -253,30 +238,35 @@ async fn limit_note() -> Option<String> {
 
 /// When the manager says a chat waits for the wallet (set to wait instead of funding at once):
 /// show it, keep its clock running until the chat may go on. False: nothing to wait for (the
-/// account had nothing at the last contact).
-async fn hold() -> bool {
+/// account had nothing at the last contact) or `stop()` ended the wait.
+async fn hold(stop: &(dyn Fn() -> bool + Sync)) -> bool {
     let at = |m: &Manager| m.refilling();
     let Some(mut when) = ready().await.and_then(|g| (*g).as_ref().and_then(at)) else { return false };
-    // Cleared however the wait ends, Stop (the send dropped) included.
+    REFILL_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Cleared only once the last waiting chat leaves, Stop included.
     struct Shown;
     impl Drop for Shown {
         fn drop(&mut self) {
-            // A write with the iPhone app in the background would hold up the chat that starts now.
+            if REFILL_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 1 {
+                return;
+            }
             if !crate::away() {
                 if dioxus::prelude::ReadableExt::peek(&REFILLING).is_some() { *REFILLING.write() = None }
                 return;
             }
             dioxus::core::spawn_forever(async {
                 while crate::away() { crate::sleep(1000).await }
-                if dioxus::prelude::ReadableExt::peek(&REFILLING).is_some() { *REFILLING.write() = None }
+                if REFILL_WAITERS.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && dioxus::prelude::ReadableExt::peek(&REFILLING).is_some()
+                {
+                    *REFILLING.write() = None
+                }
             });
         }
     }
     let _shown = Shown;
-    CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     loop {
-        if CANCEL.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        if stop() {
             return false;
         }
         // Every tick (the minutes left are counted from the clock as it's drawn), but not with the
@@ -284,6 +274,9 @@ async fn hold() -> bool {
         // task (src/ios.rs).
         if !crate::away() { *REFILLING.write() = Some(when) }
         crate::sleep(2000).await;
+        if stop() {
+            return false;
+        }
         let Some(mut g) = ready().await else { break };
         let Some(m) = g.as_mut() else { break };
         m.tick().await;
@@ -308,8 +301,8 @@ pub async fn money_added() {
 }
 
 async fn open(chat: Option<&str>) -> Result<Option<String>, String> {
-    let chat = chat.map(str::to_string).unwrap_or_else(|| CHAT.lock().unwrap().clone());
-    open_for(&chat).await
+    let chat = chat.ok_or(NOT_STARTED)?;
+    open_for(chat).await
 }
 
 /// Session secret for `chat_id` without showing a refill banner: `Ok(None)` when private sessions
@@ -342,12 +335,15 @@ pub async fn refused() -> String {
 
 /// The session ran out (402): add more to it, more each time. False: there is nothing more to
 /// add, so the request goes once more as the rest of the session's money (`REST_HEADER`).
-pub async fn ran_out(secret: &str, attempt: u32) -> bool {
+pub async fn ran_out_until(secret: &str, attempt: u32, stop: &(dyn Fn() -> bool + Sync)) -> bool {
     loop {
+        if stop() {
+            return false;
+        }
         if add(secret, attempt).await {
             return true;
         }
-        if !hold().await {
+        if !hold(stop).await {
             return false;
         }
     }
@@ -368,8 +364,11 @@ async fn add(secret: &str, attempt: u32) -> bool {
 /// proof the account's plan gives what the request needs (a frontier or uncensored model,
 /// free-model tokens), which says nothing of which account. True when one was shown: ask
 /// again. False (the plan doesn't give it): show the error.
-pub async fn needs_pass(secret: &str, label: &str) -> bool {
+pub async fn needs_pass_until(secret: &str, label: &str, stop: &(dyn Fn() -> bool + Sync)) -> bool {
     loop {
+        if stop() {
+            return false;
+        }
         let Some(mut g) = ready().await else { return false };
         let Some(m) = g.as_mut() else { return false };
         let answer = m.needs_pass(secret, label).await;
@@ -378,7 +377,7 @@ pub async fn needs_pass(secret: &str, label: &str) -> bool {
         match answer {
             Ok(retry) => return retry,
             // The account gets that label and the stock ran out, and the manager waits for it.
-            Err(_) if hold().await => continue,
+            Err(_) if hold(stop).await => continue,
             Err(_) => return false,
         }
     }
@@ -413,12 +412,11 @@ pub async fn tick() {
     }
 }
 
-/// A reply in the current chat said it cost this much (dollars): what its session still holds,
-/// as far as this phone knows.
-pub async fn note_cost(usd: f64) {
-    let chat = CHAT.lock().unwrap().clone();
+/// A reply in `chat` said it cost this much (dollars): what its session still holds, as far as
+/// this phone knows.
+pub async fn note_cost_for(chat: &str, usd: f64) {
     if let Some(m) = state().lock().await.as_mut() {
-        m.note_cost(&chat, (usd * 100_000.0).round() as i64);
+        m.note_cost(chat, (usd * 100_000.0).round() as i64);
         save(m);
     }
 }

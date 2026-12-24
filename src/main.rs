@@ -343,16 +343,6 @@ fn notification_settings() {
     #[cfg(not(target_os = "ios"))]
     js("window.android && android.notificationSettings()");
 }
-/// Puts what's drawn in a signal, except while the app is in the background (iOS): there the
-/// WebView is suspended, and a render waiting for it would stop every task until the app is back.
-/// The next piece of the answer draws it once the app is on screen again.
-pub(crate) fn draw<T: 'static>(mut s: Signal<T>, v: T) {
-    if !away() { s.set(v) }
-}
-/// A flag the screen shows, changed only when it changes and the app is on screen (`draw`).
-pub(crate) fn flag(mut s: Signal<bool>, v: bool) {
-    if *s.peek() != v && !away() { s.set(v) }
-}
 /// The app isn't on screen (iOS), so nothing should be drawn: anything on a timer checks this
 /// (`backgrounded` is for an answer's own loop, and says the answer is still coming in).
 pub(crate) fn away() -> bool {
@@ -414,6 +404,14 @@ struct Model { id: String, name: String, prompt: f64, completion: f64, request: 
 #[derive(Clone, Copy, PartialEq)]
 struct Access { frontier: bool, uncensored: bool }
 
+/// A chat reply currently running (plain or Code Mode), keyed by chat id in `App::runs`.
+#[derive(Clone)]
+pub struct LiveRun {
+    pub msg: Msg,
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub code: bool,
+}
+
 #[derive(Clone, Copy)]
 struct App {
     screen: Signal<Screen>,
@@ -427,10 +425,12 @@ struct App {
     plan_defaults: Signal<Vec<String>>,
     convs: Signal<Vec<Meta>>,
     conv: Signal<Conv>,
-    live: Signal<Option<Msg>>,
-    stop: Signal<bool>,
-    /// A request is waiting for the connection to come back.
-    waiting: Signal<bool>,
+    /// Active replies keyed by chat id so switching chats keeps every reply running.
+    runs: Signal<std::collections::HashMap<String, LiveRun>>,
+    /// Chat ids currently waiting on a dropped connection or server retry.
+    waiting: Signal<std::collections::HashSet<String>>,
+    /// Temporary chats kept in memory while another chat is open (never persisted).
+    temp_convs: Signal<std::collections::HashMap<String, Conv>>,
     attach: Signal<Vec<String>>,
     /// Files read for the next message (see files.rs).
     docs: Signal<Vec<files::Doc>>,
@@ -489,12 +489,43 @@ impl App {
     fn model_name(&self, id: &str) -> String {
         self.models.read().iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.rsplit('/').next().unwrap_or(id).to_string())
     }
-    /// After a reply: its cost comes off the balance shown. A private reply asks the server
-    /// nothing: the account's own requests right after each reply would tie the two together by
-    /// timing and address (the next refresh, on opening the account screen or the app, is exact).
-    /// A reply paid by the account itself (encrypted, or private chats off) refreshes as before.
-    fn after_reply(mut self, cost: f64, by_account: bool) {
-        self.out_of_credit();
+    /// Updates `waiting` for `chat_id` only when changed (and on screen on iOS).
+    fn set_waiting(mut self, chat_id: &str, on: bool) {
+        if self.waiting.peek().contains(chat_id) == on || away() {
+            return;
+        }
+        let mut w = self.waiting.write();
+        if on { w.insert(chat_id.to_string()); } else { w.remove(chat_id); }
+    }
+    /// Keeps native background service, wake lock, and DOM working marker aligned with `runs`.
+    fn sync_working(self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WAS_WORKING: AtomicBool = AtomicBool::new(false);
+        static WAS_AWAKE: AtomicBool = AtomicBool::new(false);
+        let (any, any_code, cur_running) = {
+            let runs = self.runs.peek();
+            let cur_id = self.conv.peek().id.clone();
+            (!runs.is_empty(), runs.values().any(|r| r.code), runs.contains_key(&cur_id))
+        };
+        if WAS_WORKING.swap(any, Ordering::SeqCst) != any {
+            working(self, any);
+        }
+        let awake_changed = WAS_AWAKE.swap(any_code, Ordering::SeqCst) != any_code;
+        let wflag = if cur_running { 1 } else { 0 };
+        let mut script = format!("document.body.dataset.working = {wflag};");
+        if !cur_running {
+            script.push_str(" const f = document.getElementById('follow'); if (f) f.hidden = true;");
+        }
+        if awake_changed {
+            script.push_str(&format!(" window.android && android.keepAwake && android.keepAwake({any_code});"));
+        }
+        js(&script);
+    }
+    /// After a reply in `chat_id`: its cost comes off the balance shown. A private reply asks the
+    /// server nothing: the account's own requests right after each reply would tie the two together
+    /// by timing and address. A reply paid by the account itself refreshes as before.
+    fn after_reply_for(mut self, chat_id: &str, cost: f64, by_account: bool) {
+        self.out_of_credit_for(chat_id);
         if by_account || !private::on() {
             return self.refresh_balance();
         }
@@ -507,14 +538,14 @@ impl App {
         {
             self.low_balance.set(Some(rem));
         }
-        bg(async move { private::note_cost(cost).await });
+        let chat_id = chat_id.to_string();
+        bg(async move { private::note_cost_for(&chat_id, cost).await });
     }
-    /// A reply that failed (or was cut short) for want of credit opens the screen that ends it at
-    /// once: Add funds (the account's page on the Play app, which takes no payment itself), the
-    /// account for a plan, and Sign up for a guest. The failed message stays in the chat, with
-    /// Retry, so it can be sent again after paying. Never opens a browser.
-    fn out_of_credit(mut self) {
-        let Some(refusal) = api::take_refusal() else { return };
+    /// A reply in `chat_id` that failed (or was cut short) for want of credit opens the screen that
+    /// ends it when that chat is the one open on screen.
+    fn out_of_credit_for(mut self, chat_id: &str) {
+        let Some(refusal) = api::take_refusal_for(chat_id) else { return };
+        if self.conv.peek().id != chat_id { return }
         let failed = self.conv.peek().messages.last().is_some_and(|m| m.error || m.content.contains("cut short because your balance ran out"));
         if !failed { return }
         self.screen.set(match (api::has_session(), refusal) {
@@ -576,6 +607,8 @@ impl App {
         self.refresh_top_ups();
     }
     fn sign_out(mut self) {
+        chat::stop_all(self);
+        self.temp_convs.write().clear();
         bg(async move { let _ = api::call("POST", "/logout", Some(json!({}))).await; api::forget(); });
         private::forget();
         sync::forget();
@@ -738,9 +771,9 @@ fn Root() -> Element {
             plan_defaults: Signal::new(vec![]),
             convs: Signal::new(convs),
             conv: Signal::new(conv),
-            live: Signal::new(None),
-            stop: Signal::new(false),
-            waiting: Signal::new(false),
+            runs: Signal::new(std::collections::HashMap::new()),
+            waiting: Signal::new(std::collections::HashSet::new()),
+            temp_convs: Signal::new(std::collections::HashMap::new()),
             attach: Signal::new(vec![]),
             docs: Signal::new(vec![]),
             wallet: Signal::new(Wallet::load()),

@@ -196,7 +196,10 @@ h2.group { font-size: 13px; font-weight: 500; text-transform: uppercase; letter-
 .msg.user .doc { font-size: 14px; margin-bottom: 6px; white-space: normal; }
 .raw { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin: 0 0 10px; }
 .guest { width: 100%; margin-top: 12px; color: var(--g); }
+.item .when-row { display: flex; align-items: center; gap: 6px; }
 .item .when { display: block; font-size: 12px; color: var(--m); }
+.busy-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--g); flex: none; animation: busy-pulse 1.4s ease-in-out infinite; }
+@keyframes busy-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .28; } }
 .foot .links { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 10px; font-size: 13px; }
 .foot .links a { color: var(--m); }
 .toggles.providers { flex-wrap: nowrap; overflow-x: auto; }

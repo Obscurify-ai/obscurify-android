@@ -623,7 +623,7 @@ fn write(mut app: App, v: &Value) {
             store::save("chats.json", &*list);
         }
     }
-    if app.conv.peek().id == conv.id && app.live.peek().is_none() && *app.conv.peek() != conv {
+    if app.conv.peek().id == conv.id && !app.runs.peek().contains_key(&conv.id) && *app.conv.peek() != conv {
         crate::chat::restore_conv_model(app, &conv);
         app.conv.set(conv);
     }
@@ -639,7 +639,7 @@ fn remove(mut app: App, id: &str) {
     } else {
         store::save("chats.json", &*list);
     }
-    if app.conv.peek().id == id && app.live.peek().is_none() {
+    if app.conv.peek().id == id && !app.runs.peek().contains_key(id) {
         app.conv.set(Conv::new());
     }
 }
@@ -739,7 +739,7 @@ async fn apply(mut app: App, k: &Keys, id: &str, rev: i64, data: &str) -> bool {
             if with_state(|s| s.convs.get(&cid).is_some_and(|r| r.rev == rev)) {
                 return true;
             }
-            if app.conv.peek().id == cid && app.live.peek().is_some() {
+            if app.runs.peek().contains_key(&cid) {
                 return false;
             }
             let rec = with_state(|s| s.convs.get(&cid).cloned()).unwrap_or_default();
@@ -779,10 +779,6 @@ async fn apply(mut app: App, k: &Keys, id: &str, rev: i64, data: &str) -> bool {
 
 async fn pull(app: App, k: &Keys) -> bool {
     for _ in 0..100 {
-        // An answer being written is saved when it ends; pull after that.
-        if app.live.peek().is_some() {
-            return true;
-        }
         let after = with_state(|s| s.after);
         let Got::Ok(v) = call(k, "GET", &format!("/records?after={after}"), None, None).await else { return false };
         if !same_store(v["epoch"].as_str()) {

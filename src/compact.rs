@@ -11,7 +11,6 @@
 //! `summarize` when its history is too big for one request (code::compact).
 
 use crate::{App, api};
-use dioxus::prelude::*;
 use serde_json::{Value, json};
 
 /// Of the context, estimated: plain chat compacts before sending past this.
@@ -111,7 +110,7 @@ fn chunks(lines: &[String], max: usize) -> Vec<String> {
 
 /// One summary request. A burst of them meets the chat's per-minute limit, so a 429 is waited
 /// out (for up to about two minutes) and a lost connection or 502/503/504 tried again.
-async fn request(model: &str, prompt: &str, stop: &impl Fn() -> bool) -> Result<String, String> {
+async fn request(chat_id: &str, model: &str, prompt: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<String, String> {
     let mut body = json!({"model": model, "stream": false, "max_tokens": SUMMARY_MAX_TOKENS, "messages": [{"role": "user", "content": prompt}]});
     api::play_guard(&mut body);
     api::consent()?;
@@ -119,7 +118,7 @@ async fn request(model: &str, prompt: &str, stop: &impl Fn() -> bool) -> Result<
     let mut attempt = 0u32;
     loop {
         let r = if api::has_session() {
-            api::web_post("/web/chat/completions", &body, 300).await
+            api::web_post_on_until("/web/chat/completions", &body, 300, Some(chat_id), stop).await
         } else {
             api::guest_post("/anon/chat/completions", &body, 300).await
         };
@@ -152,7 +151,7 @@ async fn request(model: &str, prompt: &str, stop: &impl Fn() -> bool) -> Result<
 
 /// A summary of `msgs`, built chunk by chunk so no request is near the context.
 /// `progress(done, total)` is called before each chunk.
-pub async fn summarize(model: &str, msgs: &[Value], context: u64, stop: &impl Fn() -> bool, progress: &mut impl FnMut(usize, usize)) -> Result<String, String> {
+pub async fn summarize(chat_id: &str, model: &str, msgs: &[Value], context: u64, stop: &(dyn Fn() -> bool + Sync), progress: &mut impl FnMut(usize, usize)) -> Result<String, String> {
     let max = ((context as f64 * CHUNK_SHARE) as usize * CHARS_PER_TOKEN).max(4000);
     let parts = chunks(&transcript(msgs), max);
     let mut summary = String::new();
@@ -162,9 +161,9 @@ pub async fn summarize(model: &str, msgs: &[Value], context: u64, stop: &impl Fn
         }
         progress(i, parts.len());
         let prompt = format!("{PROMPT}\n\n<summary_so_far>\n{summary}\n</summary_so_far>\n\n<next_part>\n{part}\n</next_part>");
-        summary = match request(model, &prompt, stop).await {
+        summary = match request(chat_id, model, &prompt, stop).await {
             Ok(s) => s,
-            Err(_) if !stop() => request(model, &prompt, stop).await?,
+            Err(_) if !stop() => request(chat_id, model, &prompt, stop).await?,
             Err(e) => return Err(e),
         };
     }
@@ -173,8 +172,10 @@ pub async fn summarize(model: &str, msgs: &[Value], context: u64, stop: &impl Fn
 
 /// Plain chat: compact the conversation before the latest user message when the history is
 /// near the context (`force`: the model already refused it as too long). Returns whether it did.
-pub async fn if_needed(mut app: App, model: &str, context: u64, force: bool, stop: &impl Fn() -> bool, note: &mut impl FnMut(String)) -> Result<bool, String> {
-    let conv = app.conv.peek().clone();
+pub async fn if_needed(app: App, chat_id: &str, model: &str, context: u64, force: bool, stop: &(dyn Fn() -> bool + Sync), note: &mut impl FnMut(String)) -> Result<bool, String> {
+    let Some(conv) = crate::chat::read_conv(app, chat_id) else {
+        return Ok(false);
+    };
     if !force && (tokens(&crate::chat::api_history(&conv, model, false)) as f64) < COMPACT_AT * context as f64 {
         return Ok(false);
     }
@@ -189,13 +190,15 @@ pub async fn if_needed(mut app: App, model: &str, context: u64, force: bool, sto
     before.messages.truncate(through);
     let prefix = crate::chat::api_history(&before, model, false);
     note("Summarizing earlier messages to fit the model’s context…".into());
-    let summary = summarize(model, &prefix, context, stop, &mut |done, total| {
+    let summary = summarize(chat_id, model, &prefix, context, stop, &mut |done, total| {
         if total > 1 {
             note(format!("Summarizing earlier messages to fit the model’s context… ({} of {total})", done + 1));
         }
     })
     .await?;
-    app.conv.write().compaction = Some(crate::chat::Compaction { summary, through });
+    crate::chat::mutate_conv(app, chat_id, |c| {
+        c.compaction = Some(crate::chat::Compaction { summary, through });
+    });
     note("Earlier messages were summarized to fit this model’s context.".into());
     Ok(true)
 }

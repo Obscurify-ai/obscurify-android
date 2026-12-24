@@ -10,10 +10,10 @@
 //! the pinned VM; otherwise tools go to the server as before.
 
 use crate::{App, api, code};
-use dioxus::prelude::*;
 use obscurify_tee_verify::e2ee;
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_URL: &str = "https://2f8529d5f8deaa823b88262719630eddad540043-8095.dstack-pha1-prod9.phala.network";
 const DEFAULT_COMPOSE: &str = "633b4353cf739f0744ae3618308c9cbe1c517d9da0bde1f1c2140c1446906a01";
@@ -126,7 +126,7 @@ async fn attest() -> Result<String, String> {
 }
 
 /// Chat `chat`'s Ed25519 tool lease, asked for on its own session (private session secret or cookie).
-async fn ticket(chat: &str, want_usd: f64, strict: bool, force: bool) -> Result<String, String> {
+async fn ticket(chat: &str, want_usd: f64, strict: bool, force: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<String, String> {
     let now = crate::store::now();
     if !force
         && let Some((_, t, _, _)) = TICKETS.lock().unwrap().iter().find(|(c, _, credit, until)| c == chat && *until > now && (!strict || *credit >= want_usd))
@@ -138,7 +138,7 @@ async fn ticket(chat: &str, want_usd: f64, strict: bool, force: bool) -> Result<
     } else {
         json!({})
     };
-    let v = api::web_post_on("/web/tools/ticket", &req, 30, Some(chat)).await?;
+    let v = api::web_post_on_until("/web/tools/ticket", &req, 30, Some(chat), stop).await?;
     let t = v["ticket"].as_str().filter(|t| !t.is_empty()).ok_or(UNAVAILABLE)?.to_string();
     let credit = v["credit_usd"].as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v["credit_usd"].as_f64()).unwrap_or(0.0);
     let life = v["expires_in"].as_i64().unwrap_or(3600);
@@ -150,11 +150,11 @@ async fn ticket(chat: &str, want_usd: f64, strict: bool, force: bool) -> Result<
 
 /// One sealed call: lease embedded inside padded plaintext, encrypted to the attested key with no
 /// Authorization header, its padded answer decrypted with this call's own key.
-async fn send(chat: &str, base_call: &Value, want_usd: f64, strict: bool, force_ticket: bool, timeout: u64) -> Result<Value, String> {
+async fn send(chat: &str, base_call: &Value, want_usd: f64, strict: bool, force_ticket: bool, timeout: u64, stop: &(dyn Fn() -> bool + Sync)) -> Result<Value, String> {
     let (url, _) = pin().ok_or(UNAVAILABLE)?;
     let own = |e: String| if matches!(api::status_of(&e).0, 401 | 402 | 409) { api::msg(e) } else { e };
     let key = attest().await.map_err(own)?;
-    let lease = ticket(chat, want_usd, strict, force_ticket).await.map_err(own)?;
+    let lease = ticket(chat, want_usd, strict, force_ticket, stop).await.map_err(own)?;
     let mut call_obj = base_call.clone();
     call_obj["lease"] = Value::String(lease);
     let plain = json!({"messages": [{"role": "user", "content": pad_json(&call_obj)}]}).to_string();
@@ -175,7 +175,7 @@ async fn send(chat: &str, base_call: &Value, want_usd: f64, strict: bool, force_
     serde_json::from_str(v["choices"][0]["message"]["content"].as_str().unwrap_or("")).map_err(|_| UNAVAILABLE.to_string())
 }
 
-pub async fn call(mut app: App, chat: &str, path: &str, body: &Value, timeout: u64) -> Result<Value, String> {
+pub async fn call(app: App, chat: &str, path: &str, body: &Value, timeout: u64, stop: Arc<AtomicBool>) -> Result<Value, String> {
     let name = tool_name(path).ok_or(UNAVAILABLE)?;
     let mut args = body.clone();
     let request_id = args.as_object_mut().and_then(|o| o.remove("request_id"));
@@ -187,10 +187,11 @@ pub async fn call(mut app: App, chat: &str, path: &str, body: &Value, timeout: u
     let mut strict = false;
     let mut force_ticket = false;
     let (mut delay, mut waits, mut refreshes) = (1000, 0, 0);
+    let stopped = || stop.load(Ordering::SeqCst);
     loop {
-        match send(chat, &base_call, want_usd, strict, force_ticket, timeout).await {
+        match send(chat, &base_call, want_usd, strict, force_ticket, timeout, &stopped).await {
             Ok(result) => {
-                app.waiting.set(false);
+                app.set_waiting(chat, false);
                 return answer(name, result);
             }
             Err(e) if api::status_of(&e).0 == 402 && e.contains('\u{1}') && name == "market_call" && !strict => {
@@ -208,14 +209,14 @@ pub async fn call(mut app: App, chat: &str, path: &str, body: &Value, timeout: u
                     force_ticket = true;
                 }
             }
-            Err(e) if api::transient(&e) && !(name == "market_call" && api::status_of(&e).0 == 503) && !*app.stop.peek() => {
+            Err(e) if api::transient(&e) && !(name == "market_call" && api::status_of(&e).0 == 503) && !stopped() => {
                 let offline = api::status_of(&e).0 == 0 && !api::reachable().await;
-                if !code::wait_again(app, &mut delay, &mut waits, offline).await {
+                if !code::wait_again(app, chat, &mut delay, &mut waits, offline, &stopped).await {
                     return Err(format!("The tool request kept failing ({}). Try again later, or carry on without it.", api::msg(e)));
                 }
             }
             Err(e) => {
-                app.waiting.set(false);
+                app.set_waiting(chat, false);
                 return Err(api::msg(e));
             }
         }

@@ -108,68 +108,132 @@ pub struct Pending {
 
 const PENDING: &str = "pending.json";
 
-/// Remembers the answer now being written (not for temporary chats, which aren't kept).
-pub(crate) fn remember_sealed(app: App, reply: &Option<String>, model: &str, code: bool, sealed: Option<api::Sealed>) {
-    let c = app.conv.peek();
-    match reply {
-        Some(r) if !c.temp => store::save(PENDING, &Pending { reply: r.clone(), chat: c.id.clone(), model: model.into(), code, sealed }),
-        _ => store::remove(PENDING),
+fn load_pending() -> std::collections::HashMap<String, Pending> {
+    let v: Value = store::load(PENDING);
+    if v.get("reply").is_some_and(Value::is_string) && v.get("chat").is_some_and(Value::is_string) {
+        if let Ok(p) = serde_json::from_value::<Pending>(v)
+            && !p.reply.is_empty()
+            && !p.chat.is_empty()
+        {
+            let mut m = std::collections::HashMap::new();
+            m.insert(p.chat.clone(), p);
+            return m;
+        }
+        return std::collections::HashMap::new();
+    }
+    serde_json::from_value(v).unwrap_or_default()
+}
+
+fn save_pending(map: &std::collections::HashMap<String, Pending>) {
+    if map.is_empty() {
+        store::remove(PENDING);
+    } else {
+        store::save(PENDING, map);
     }
 }
 
-pub(crate) fn forget_pending() { store::remove(PENDING) }
+/// Remembers the answer now being written for `chat_id` (not for temporary chats, which stay in RAM).
+pub(crate) fn remember_sealed(chat_id: &str, temp: bool, reply: &Option<String>, model: &str, code: bool, sealed: Option<api::Sealed>) {
+    if temp {
+        return;
+    }
+    let mut map = load_pending();
+    match reply {
+        Some(r) => {
+            map.insert(chat_id.to_string(), Pending { reply: r.clone(), chat: chat_id.to_string(), model: model.into(), code, sealed });
+        }
+        None => {
+            map.remove(chat_id);
+        }
+    }
+    save_pending(&map);
+}
+
+pub(crate) fn forget_pending(chat_id: &str) {
+    let mut map = load_pending();
+    if map.remove(chat_id).is_some() {
+        save_pending(&map);
+    }
+}
+
+pub(crate) fn forget_all_pending() { store::remove(PENDING) }
 
 /// The key and checking material kept for held reply `id`, if it's an encrypted one.
 pub(crate) fn pending_sealed(id: &str) -> Option<api::Sealed> {
-    let p: Pending = store::load(PENDING);
-    (p.reply == id).then_some(p.sealed).flatten()
+    load_pending().into_values().find(|p| p.reply == id).and_then(|p| p.sealed)
 }
 
-/// The open chat's tool-call tag (Encrypted Code Mode), made and saved with the chat on first use.
-pub(crate) fn tool_text(mut app: App) -> obscurify_tee_verify::tooltext::ToolText {
+/// Chat `chat_id`'s tool-call tag (Encrypted Code Mode), made and saved with the chat on first use.
+pub(crate) fn tool_text(app: App, chat_id: &str) -> obscurify_tee_verify::tooltext::ToolText {
     use obscurify_tee_verify::tooltext::ToolText;
-    let tag = app.conv.peek().tool_tag.clone();
-    if let Ok(t) = ToolText::with_tag(&tag) {
+    if let Some(tag) = read_conv(app, chat_id).map(|c| c.tool_tag)
+        && let Ok(t) = ToolText::with_tag(&tag)
+    {
         return t;
     }
     let t = ToolText::new();
-    app.conv.write().tool_tag = t.tag().to_string();
+    let tag = t.tag().to_string();
+    mutate_conv(app, chat_id, |c| c.tool_tag = tag);
     t
 }
 
-/// Stops the answer: here, and on the server, where it would otherwise carry on.
-pub(crate) fn stop_answer(mut app: App) {
-    app.stop.set(true);
-    crate::private::cancel_wait();
-    api::cancel_current();
-    forget_pending();
+/// Stops just `chat_id`'s answer: here, and on the server, where it would otherwise carry on.
+pub(crate) fn stop_chat(app: App, chat_id: &str) {
+    if let Some(run) = app.runs.peek().get(chat_id) {
+        run.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    api::cancel_chat(chat_id);
+    app.set_waiting(chat_id, false);
+    forget_pending(chat_id);
 }
 
-/// On start: an answer the app was writing when it was closed or killed is picked up where the
-/// server has it (from the start: the phone kept none of it), into its own chat.
-pub fn finish_pending(mut app: App) {
-    let p: Pending = store::load(PENDING);
-    if p.reply.is_empty() || !api::has_session() || app.live.peek().is_some() {
+/// Stops and clears every active run (wipe or sign-out). Tasks discard their result once removed.
+pub(crate) fn stop_all(mut app: App) {
+    let entries: Vec<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)> =
+        app.runs.write().drain().map(|(id, r)| (id, r.stop)).collect();
+    for (id, stop) in entries {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        api::cancel_chat(&id);
+    }
+    app.waiting.write().clear();
+    api::forget_all_threads();
+    forget_all_pending();
+    app.sync_working();
+}
+
+/// On start: every answer the app was writing when it closed is picked up concurrently in its own chat.
+pub fn finish_pending(app: App) {
+    if !api::has_session() {
         return;
     }
-    if app.conv.peek().id != p.chat {
-        let c = Conv::load(&p.chat);
-        if c.id != p.chat { return forget_pending() }
-        app.conv.set(c);
-    }
-    if !p.model.is_empty() && app.settings.peek().model != p.model {
-        app.settings.write().model = p.model.clone();
-    }
-    if p.code {
-        // The last step saved (a checkpoint) is where the run goes on from, with this reply.
-        let last_is_answer = app.conv.peek().messages.last().is_some_and(|m| m.role == "assistant");
-        let from = if last_is_answer { app.conv.write().messages.pop() } else { None };
-        let from = from.map(|mut m| { m.interrupted.clear(); m.content.clear(); m.reasoning.clear(); m });
-        crate::code::turn_following(app, from, Some(p.reply));
-    } else if app.conv.peek().messages.last().is_some_and(|m| m.role == "user") {
-        run_with(app, Some(p.reply));
-    } else {
-        forget_pending();
+    let entries = load_pending();
+    for (chat_id, p) in entries {
+        if p.reply.is_empty() || app.runs.peek().contains_key(&chat_id) {
+            continue;
+        }
+        let c = Conv::load(&chat_id);
+        if c.id != chat_id {
+            forget_pending(&chat_id);
+            continue;
+        }
+        let model = if !p.model.is_empty() { p.model.clone() } else { app.settings.peek().model.clone() };
+        if p.code {
+            let mut from = None;
+            if c.messages.last().is_some_and(|m| m.role == "assistant")
+                && let Some(updated) = mutate_conv(app, &chat_id, |cv| {
+                    from = cv.messages.pop();
+                })
+                && updated.id == app.conv.peek().id
+            {
+                save_chat(app);
+            }
+            let from = from.map(|mut m| { m.interrupted.clear(); m.content.clear(); m.reasoning.clear(); m });
+            crate::code::turn_following(app, Some(chat_id), Some(model), from, Some(p.reply));
+        } else if c.messages.last().is_some_and(|m| m.role == "user") {
+            run_for(app, chat_id, model, Some(p.reply));
+        } else {
+            forget_pending(&chat_id);
+        }
     }
 }
 
@@ -218,24 +282,88 @@ impl Conv {
     pub fn load(id: &str) -> Self { let c: Conv = store::load(&format!("chat-{id}.json")); if c.id.is_empty() { Conv::new() } else { c } }
 }
 
+/// Reads a conversation by id from the open chat, RAM temp chats, or disk.
+pub(crate) fn read_conv(app: App, chat_id: &str) -> Option<Conv> {
+    if app.conv.peek().id == chat_id {
+        return Some(app.conv.peek().clone());
+    }
+    if let Some(c) = app.temp_convs.peek().get(chat_id) {
+        return Some(c.clone());
+    }
+    let c: Conv = store::load(&format!("chat-{chat_id}.json"));
+    (c.id == chat_id).then_some(c)
+}
+
+/// Mutates a conversation by id (open chat, RAM temp map, or disk file) without touching other chats.
+pub(crate) fn mutate_conv(mut app: App, chat_id: &str, f: impl FnOnce(&mut Conv)) -> Option<Conv> {
+    if app.conv.peek().id == chat_id {
+        let mut c = app.conv.write();
+        f(&mut c);
+        return Some(c.clone());
+    }
+    if app.temp_convs.peek().contains_key(chat_id) {
+        let mut map = app.temp_convs.write();
+        let c = map.get_mut(chat_id)?;
+        f(c);
+        return Some(c.clone());
+    }
+    let path = format!("chat-{chat_id}.json");
+    let mut c: Conv = store::load(&path);
+    if c.id != chat_id {
+        return None;
+    }
+    f(&mut c);
+    store::save(&path, &c);
+    Some(c)
+}
+
+/// Updates the streaming message shown for `chat_id` if its run is still active.
+pub(crate) fn update_live(mut app: App, chat_id: &str, msg: Msg) {
+    if !app.runs.peek().contains_key(chat_id) {
+        return;
+    }
+    if let Some(run) = app.runs.write().get_mut(chat_id) {
+        run.msg = msg;
+    }
+}
+
+/// Keeps a non-empty or running temporary chat in RAM before replacing the open chat view.
+fn stash_current_temp(mut app: App) {
+    let cur = app.conv.peek().clone();
+    if cur.temp && (!cur.messages.is_empty() || app.runs.peek().contains_key(&cur.id)) {
+        app.temp_convs.write().insert(cur.id.clone(), cur);
+    }
+}
+
 /// Saves the open chat and moves it to the top of the list.
 pub(crate) fn save_chat(app: App) { save(app) }
 
-fn save(mut app: App) {
+fn save(app: App) {
     let c = app.conv.peek().clone();
-    if c.messages.is_empty() || c.temp {
+    let running = app.runs.peek().contains_key(&c.id);
+    save_conv(app, &c, running);
+}
+
+pub(crate) fn save_conv(mut app: App, c: &Conv, is_running: bool) {
+    if c.temp {
+        if app.conv.peek().id != c.id && (!c.messages.is_empty() || is_running) {
+            app.temp_convs.write().insert(c.id.clone(), c.clone());
+        }
+        return;
+    }
+    if c.messages.is_empty() {
         return;
     }
     let now = store::now();
-    store::save(&format!("chat-{}.json", c.id), &c);
-    search_upsert(&c, now, app);
+    store::save(&format!("chat-{}.json", c.id), c);
+    search_upsert(c, now, app);
     let mut list = app.convs.write();
     list.retain(|m| m.id != c.id);
     list.insert(0, Meta { id: c.id.clone(), title: c.title.clone(), updated: now });
     store::save("chats.json", &*list);
     drop(list);
     crate::sync::changed(app, &c.id);
-    if app.live.peek().is_none() {
+    if !is_running && !app.runs.peek().contains_key(&c.id) {
         maybe_title(app, &c.id);
     }
 }
@@ -672,6 +800,12 @@ fn maybe_title(mut app: App, chat_id: &str) {
         app.settings.peek().model.clone()
     };
     let encrypted = api::has_session() && app.settings.peek().encrypted;
+    // Never send a chat that already has encrypted replies out in plaintext just because the
+    // global Encrypted toggle was turned off while working in another chat.
+    let had_encrypted = c.messages.iter().any(|m| m.tee.iter().any(|s| s.encrypted));
+    if had_encrypted && !encrypted {
+        return;
+    }
     let (model, max_tokens) = if let Some(base) = raw_model.strip_suffix(":thinking") {
         if app.models.peek().iter().any(|m| m.id == base && (!encrypted || m.e2ee)) {
             (base.to_string(), 80u32)
@@ -705,7 +839,7 @@ fn maybe_title(mut app: App, chat_id: &str) {
             encrypted_reasoning(&app, &model, &mut body);
         }
         let res = if encrypted {
-            api::title_encrypted(&body).await
+            api::title_encrypted(&id, &body).await
         } else {
             api::title_post(&id, &body)
                 .await
@@ -792,28 +926,9 @@ fn rename_chat(mut app: App, id: &str, title: &str) {
     crate::sync::changed(app, id);
 }
 
-/// Runs `then` once no answer is streaming. One that is gets stopped first and is saved, as far
-/// as it got, to its own chat (as on the web): switching used to do nothing until it finished.
-fn after_answer(app: App, then: impl FnOnce(App) + 'static) {
-    if app.live.peek().is_none() {
-        return then(app);
-    }
-    stop_answer(app);
-    bg(async move {
-        for _ in 0..100 {
-            if app.live.peek().is_none() {
-                break;
-            }
-            crate::sleep(50).await;
-        }
-        then(app);
-    });
-}
-
-/// A fresh chat, on the first favorite the account can use (as on the web); without one, on the
-/// same model.
+/// A fresh chat, leaving any running chats streaming in the background.
 fn new_chat(app: App) {
-    after_answer(app, start_new_chat);
+    start_new_chat(app);
 }
 
 /// Set once the app has opened on its starting model, so later plan refreshes leave the pick alone.
@@ -898,9 +1013,7 @@ fn first_usable_favorite(app: &App) -> Option<String> {
 }
 
 fn start_new_chat(mut app: App) {
-    if app.live.peek().is_some() {
-        return;
-    }
+    stash_current_temp(app);
     if let Some(id) = first_usable_favorite(&app)
         && app.settings.peek().model != id
     {
@@ -910,6 +1023,28 @@ fn start_new_chat(mut app: App) {
     // A new chat stays temporary while Temp is on, as on the web.
     let temp = app.conv.peek().temp;
     app.conv.set(Conv { temp, ..Conv::new() });
+    app.sync_working();
+}
+
+fn open_chat(mut app: App, id: &str, jump: Option<crate::search::Hit>) {
+    stash_current_temp(app);
+    let conv = if let Some(t) = app.temp_convs.write().remove(id) {
+        t
+    } else {
+        Conv::load(id)
+    };
+    if !conv.temp || !conv.messages.is_empty() {
+        restore_conv_model(app, &conv);
+    }
+    app.conv.set(conv);
+    app.sync_working();
+    if let Some(h) = &jump {
+        let idx = h.msg_idx.map_or(-1i64, |i| i as i64);
+        let find_js = serde_json::to_string(&h.find).unwrap_or_else(|_| "\"\"".into());
+        if idx >= 0 || !h.find.is_empty() {
+            js(&format!("window.obsJump && obsJump({idx}, {find_js})"));
+        }
+    }
 }
 
 /// Temp on: a fresh chat that is never saved. Temp off: a fresh, ordinary chat.
@@ -944,54 +1079,65 @@ fn encrypted_reasoning(app: &App, model: &str, body: &mut Value) {
     }
 }
 
-fn toggle_temp(app: App) {
-    after_answer(app, |mut app| {
-        let temp = !app.conv.peek().temp;
-        start_new_chat(app);
-        app.conv.write().temp = temp;
-    });
+fn toggle_temp(mut app: App) {
+    let temp = !app.conv.peek().temp;
+    start_new_chat(app);
+    app.conv.write().temp = temp;
 }
 
 /// Deletes every chat and the chat settings from the phone. The session and the wallet
 /// (vouchers not yet added to the balance, which are money) stay.
-fn wipe(app: App) {
-    after_answer(app, |mut app| {
-        crate::sync::begin_wipe();
-        if let Ok(dir) = std::fs::read_dir(store::dir()) {
-            for e in dir.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("chat-") && name.ends_with(".json") {
-                    let _ = std::fs::remove_file(e.path());
-                }
+fn wipe(mut app: App) {
+    stop_all(app);
+    app.temp_convs.write().clear();
+    crate::sync::begin_wipe();
+    if let Ok(dir) = std::fs::read_dir(store::dir()) {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("chat-") && name.ends_with(".json") {
+                let _ = std::fs::remove_file(e.path());
             }
         }
-        store::remove("chats.json");
-        store::remove("settings.json");
-        title_seq().lock().unwrap().clear();
-        title_tried().lock().unwrap().clear();
-        search_wipe(app);
-        // The synced copy goes too, or the chats would come straight back.
-        bg(crate::sync::wipe());
-        app.convs.set(vec![]);
-        app.conv.set(Conv::new());
-        app.settings.set(crate::Settings::default());
-        app.overlay.set(Overlay::None);
-        app.say("Chats and settings deleted from this phone");
-    });
+    }
+    store::remove("chats.json");
+    store::remove("settings.json");
+    title_seq().lock().unwrap().clear();
+    title_tried().lock().unwrap().clear();
+    search_wipe(app);
+    // The synced copy goes too, or the chats would come straight back.
+    bg(crate::sync::wipe());
+    app.convs.set(vec![]);
+    app.conv.set(Conv::new());
+    app.settings.set(crate::Settings::default());
+    app.overlay.set(Overlay::None);
+    app.sync_working();
+    app.say("Chats and settings deleted from this phone");
 }
 
 fn delete(mut app: App, id: &str) {
-    cancel_title(id);
-    store::remove(&format!("chat-{id}.json"));
-    search_remove(id, app);
-    let mut list = app.convs.write();
-    list.retain(|m| m.id != id);
-    store::save("chats.json", &*list);
-    drop(list);
-    crate::sync::deleted(app, id);
-    if app.conv.peek().id == id {
-        app.conv.set(Conv::new())
+    if let Some(run) = app.runs.write().remove(id) {
+        run.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        api::cancel_chat(id);
     }
+    app.set_waiting(id, false);
+    forget_pending(id);
+    api::forget_thread(id);
+    let was_temp = app.temp_convs.write().remove(id).is_some()
+        || (app.conv.peek().id == id && app.conv.peek().temp);
+    if !was_temp {
+        cancel_title(id);
+        store::remove(&format!("chat-{id}.json"));
+        search_remove(id, app);
+        let mut list = app.convs.write();
+        list.retain(|m| m.id != id);
+        store::save("chats.json", &*list);
+        drop(list);
+        crate::sync::deleted(app, id);
+    }
+    if app.conv.peek().id == id {
+        app.conv.set(Conv::new());
+    }
+    app.sync_working();
 }
 
 /// `<think>…</think>` at the start of an answer is reasoning some models put inline.
@@ -1123,8 +1269,8 @@ pub(crate) fn sound_trace(trace: &[Value]) -> Vec<Value> {
 }
 
 /// A reply cut to what its private session had left says so.
-fn balance_ended(msg: &mut Msg) {
-    api::note(api::Refusal::TopUp);
+fn balance_ended(chat_id: &str, msg: &mut Msg) {
+    api::note_for(chat_id, api::Refusal::TopUp);
     if !msg.content.is_empty() { msg.content.push_str("\n\n") }
     msg.content.push_str("*This reply was cut short because your balance ran out. Add funds to keep chatting.*");
 }
@@ -1153,21 +1299,22 @@ pub(crate) struct Enc<'a> {
 /// Streams one completion into `msg` (content and reasoning), calling `show` as it grows. Returns
 /// the tool calls it made (OpenAI shape) and its reasoning_details. `follow` reads a background
 /// reply the server is holding instead of asking.
-pub(crate) async fn stream(body: &Value, msg: &mut Msg, stop: &impl Fn() -> bool, show: &mut impl FnMut(&Msg), follow: Option<String>) -> Result<Step, String> {
-    stream_noting(body, msg, stop, show, follow, &mut |_: &Option<String>, _: Option<&api::Sealed>| {}, None).await
+pub(crate) async fn stream(chat_id: &str, body: &Value, msg: &mut Msg, stop: &(dyn Fn() -> bool + Sync), show: &mut impl FnMut(&Msg), follow: Option<String>) -> Result<Step, String> {
+    stream_noting(chat_id, body, msg, stop, show, follow, &mut |_: &Option<String>, _: Option<&api::Sealed>| {}, None).await
 }
 
 /// `stream`, telling `note` the background reply's id (and an encrypted one's key) as soon as it's
 /// known. `enc`: sealed for the enclave, the tool calls read out of the decrypted text (ToolText).
-pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() -> bool, show: &mut impl FnMut(&Msg), follow: Option<String>, note: &mut impl FnMut(&Option<String>, Option<&api::Sealed>), enc: Option<Enc<'_>>) -> Result<Step, String> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_noting(chat_id: &str, body: &Value, msg: &mut Msg, stop: &(dyn Fn() -> bool + Sync), show: &mut impl FnMut(&Msg), follow: Option<String>, note: &mut impl FnMut(&Option<String>, Option<&api::Sealed>), enc: Option<Enc<'_>>) -> Result<Step, String> {
     let mut resp = match (follow, &enc) {
         // A held reply is read with the key kept for it, if it was encrypted.
         (Some(id), _) => match pending_sealed(&id) {
-            Some(sealed) => api::follow_encrypted(&id, &sealed).await?,
-            None => api::follow(&id).await?,
+            Some(sealed) => api::follow_encrypted(chat_id, &id, &sealed).await?,
+            None => api::follow(chat_id, &id).await?,
         },
-        (None, Some(e)) => api::chat_encrypted(body, Some(e.tools), e.chat).await?,
-        (None, None) => api::chat(body).await?,
+        (None, Some(e)) => api::chat_encrypted(body, Some(e.tools), e.chat, stop).await?,
+        (None, None) => api::chat(chat_id, body, stop).await?,
     };
     note(&resp.id, resp.sealed.as_ref());
     // The text shown is what the parser passes on: never a tagged call.
@@ -1249,7 +1396,7 @@ pub(crate) async fn stream_noting(body: &Value, msg: &mut Msg, stop: &impl Fn() 
     if !finished {
         calls.clear();
     }
-    if at_length && calls.is_empty() && resp.rest { balance_ended(msg) }
+    if at_length && calls.is_empty() && resp.rest { balance_ended(chat_id, msg) }
     msg.suggest = if refused { suggest } else { None };
     let checked = match (finished, resp.sealed.take(), resp.receipt.take()) {
         (true, Some(sealed), Some(receipt)) => Some((receipt, resp.route.take(), std::mem::take(&mut resp.raw), sealed)),
@@ -1264,77 +1411,74 @@ pub(crate) fn reasoning(d: &Value) -> Option<&str> { d["reasoning"].as_str().or(
 /// A finished encrypted reply to check: its receipt, route, bytes, and what checking needs.
 pub(crate) type Checked = (String, Option<String>, Vec<u8>, api::Sealed);
 
-/// Asks for the next answer and streams it into `live`, then appends it to the chat.
-fn run(app: App) { run_with(app, None) }
-
-/// `run`, or with `follow`, the background reply the server holds for the last question.
-fn run_with(mut app: App, follow: Option<String>) {
-    if app.live.peek().is_some() {
-        return;
-    }
-    // A guest chats with the one model guests get.
+/// Asks for the next answer in the open chat and streams it into `runs[chat_id]`.
+fn run(mut app: App) {
     if !api::has_session() {
         app.settings.write().model = crate::FREE_MODEL.into();
     }
     keep_offered(app);
-    api::take_refusal(); // only this run's refusal opens a screen
+    let chat_id = app.conv.peek().id.clone();
     let model = app.settings.peek().model.clone();
-    if crate::code::active(&app, &model) {
-        return crate::code::turn(app, None);
+    run_for(app, chat_id, model, None);
+}
+
+/// Starts a background reply for `chat_id` (optionally resuming a server-held `follow` reply).
+fn run_for(mut app: App, chat_id: String, model: String, follow: Option<String>) {
+    if app.runs.peek().contains_key(&chat_id) {
+        return;
     }
+    api::take_refusal_for(&chat_id);
+    if follow.is_none() && crate::code::active(&app, &model) {
+        return crate::code::turn_following(app, Some(chat_id), Some(model), None, None);
+    }
+    let is_temp = read_conv(app, &chat_id).is_some_and(|c| c.temp);
     // Web search follows the Tools switch, as on the web: no switch of its own. None when encrypted.
     let encrypted = api::has_session() && app.settings.peek().encrypted;
     let web_search = api::has_session() && app.settings.peek().tools && !encrypted;
-    // A reply picked up again is read with the key kept for it.
-    let follow_sealed = follow.as_ref().and_then(|id| {
-        let p: Pending = store::load(PENDING);
-        (p.reply == *id).then_some(p.sealed).flatten()
-    });
-    app.stop.set(false);
-    app.live.set(Some(Msg { role: "assistant".into(), model: model.clone(), ..Default::default() }));
-    js("document.body.dataset.working = 1; const m = document.getElementById('msgs'); if (m) { m.dataset.pin = 1; m.scrollTop = m.scrollHeight }");
-    crate::working(app, true);
+    let follow_sealed = follow.as_ref().and_then(|id| pending_sealed(id));
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first = Msg { role: "assistant".into(), model: model.clone(), ..Default::default() };
+    app.runs.write().insert(chat_id.clone(), crate::LiveRun { msg: first.clone(), stop: stop_flag.clone(), code: false });
+    app.sync_working();
     bg(async move {
-        let stop = || *app.stop.peek();
+        let stop = move || stop_flag.load(std::sync::atomic::Ordering::SeqCst);
         let context = app.models.peek().iter().find(|m| m.id == model).map(|m| m.context).filter(|c| *c > 0).unwrap_or(crate::code::DEFAULT_CONTEXT);
-        // A long chat: summarize the earlier messages first so the request fits the model's
-        // context (compact.rs). The latest message always goes as it is. `resent`: once refused
-        // as too long, it compacts (all of it, now) and sends the same message again, once.
         let mut resent = false;
         let mut compacted = false;
-        let mut msg;
+        let mut msg = first;
         let mut follow = follow;
-        let chat_id = app.conv.peek().id.clone();
-        crate::private::set_chat(&chat_id);
         let mut checked: Option<Checked> = None;
         let mut cost = 0.0;
         loop {
             let force = resent;
-            let mut shown = app.live.peek().clone().unwrap_or_default();
-            // Summarizing would send the chat to be read: never when encrypted.
-            let summarized = if follow.is_some() || encrypted { Ok(false) } else { crate::compact::if_needed(app, &model, context, force, &stop, &mut |note: String| {
-                shown.content = note;
-                crate::draw(app.live, Some(shown.clone()));
-            }).await };
+            let mut shown = msg.clone();
+            let summarized = if follow.is_some() || encrypted {
+                Ok(false)
+            } else {
+                crate::compact::if_needed(app, &chat_id, &model, context, force, &stop, &mut |note: String| {
+                    shown.content = note;
+                    if !crate::backgrounded() { update_live(app, &chat_id, shown.clone()); }
+                }).await
+            };
             match summarized {
                 Ok(done) => compacted |= done,
                 Err(e) => {
-                    msg = app.live.peek().clone().unwrap_or_default();
                     msg.error = true;
                     msg.content = format!("Couldn’t summarize the earlier messages to fit the model’s context: {e}");
                     break;
                 }
             }
-            if compacted {
-                save(app);
+            if compacted && let Some(c) = read_conv(app, &chat_id) {
+                save_conv(app, &c, true);
             }
-            let mut fresh = app.live.peek().clone().unwrap_or_default();
-            fresh.content.clear();
-            fresh.compacted = compacted;
+            let fresh = Msg { role: "assistant".into(), model: model.clone(), compacted, ..Default::default() };
             let started = fresh.clone();
-            crate::draw(app.live, Some(fresh));
+            if !crate::backgrounded() { update_live(app, &chat_id, fresh.clone()); }
             let mut overflow = false;
-            let mut body = json!({"model": model, "messages": api_history(&app.conv.peek(), &model, false), "stream": true});
+            let Some(conv_now) = read_conv(app, &chat_id) else {
+                break;
+            };
+            let mut body = json!({"model": model, "messages": api_history(&conv_now, &model, false), "stream": true});
             if crate::private::on() {
                 body["stream_options"] = json!({"include_usage": true});
             }
@@ -1345,34 +1489,33 @@ fn run_with(mut app: App, follow: Option<String>) {
                 encrypted_reasoning(&app, &model, &mut body);
             }
             msg = started;
-            // No connection: wait for it. A server answering 502/503/504 is waited on for a while.
             let mut delay = 1000;
             let mut waits = 0;
             let following = follow.take();
             let first = loop {
                 let asked = match (&following, &follow_sealed) {
-                    (Some(id), Some(sealed)) => api::follow_encrypted(id, sealed).await,
-                    (Some(id), None) => api::follow(id).await,
-                    (None, _) if encrypted => api::chat_encrypted(&body, None, &chat_id).await,
-                    (None, _) => api::chat(&body).await,
+                    (Some(id), Some(sealed)) => api::follow_encrypted(&chat_id, id, sealed).await,
+                    (Some(id), None) => api::follow(&chat_id, id).await,
+                    (None, _) if encrypted => api::chat_encrypted(&body, None, &chat_id, &stop).await,
+                    (None, _) => api::chat(&chat_id, &body, &stop).await,
                 };
                 match asked {
-                    Err(e) if (e == api::OFFLINE || e == api::UNAVAILABLE) && !*app.stop.peek()
-                        && crate::code::wait_again(app, &mut delay, &mut waits, e == api::OFFLINE).await => {}
-                    other => { crate::flag(app.waiting, false); break other }
+                    Err(e) if (e == api::OFFLINE || e == api::UNAVAILABLE) && !stop()
+                        && crate::code::wait_again(app, &chat_id, &mut delay, &mut waits, e == api::OFFLINE, &stop).await => {}
+                    other => { app.set_waiting(&chat_id, false); break other }
                 }
             };
             match first {
                 Err(e) => { msg.error = true; msg.content = e; }
                 Ok(mut resp) => {
-                    remember_sealed(app, &resp.id, &model, false, resp.sealed.clone());
+                    remember_sealed(&chat_id, is_temp, &resp.id, &model, false, resp.sealed.clone());
                     let mut buf: Vec<u8> = vec![];
-                    let mut drawn = store::now();
+                    let mut drawn = 0i64;
                     let mut ended = false;
                     let mut refused = false;
                     let mut at_length = false;
                     'read: while let Some(chunk) = resp.next(&stop).await {
-                        if *app.stop.peek() { break }
+                        if stop() { break }
                         let chunk = match chunk { Ok(c) => c, Err(e) => { if msg.content.is_empty() { msg.error = true; msg.content = e } break } };
                         buf.extend_from_slice(&chunk);
                         while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
@@ -1387,9 +1530,8 @@ fn run_with(mut app: App, follow: Option<String>) {
                             cost += v["usage"]["cost"].as_f64().unwrap_or(0.0);
                             if let Some(s) = suggestion(&v) { msg.suggest = Some(s) }
                             if !v["error"].is_null() {
-                                api::note_refusal(0, &v);
+                                api::note_refusal_for(&chat_id, 0, &v);
                                 let e = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or("The model returned an error");
-                                // Refused as too long: compact and send again, once.
                                 if !resent && msg.content.is_empty() && crate::code::too_long(&e.to_lowercase()) {
                                     overflow = true;
                                     break 'read;
@@ -1410,19 +1552,17 @@ fn run_with(mut app: App, follow: Option<String>) {
                         }
                         if store::now() - drawn > 60 && !crate::backgrounded() {
                             drawn = store::now();
-                            app.live.set(Some(msg.clone()));
+                            update_live(app, &chat_id, msg.clone());
                         }
                     }
-                    // The model's own filter stopped it before it said anything: say so, not a blank reply.
                     if refused && !msg.error && msg.content.trim().is_empty() { msg.content = DECLINED.into() }
                     if !refused || msg.error { msg.suggest = None }
-                    if at_length && resp.rest && !msg.error { balance_ended(&mut msg) }
-                    if !overflow && msg.content.is_empty() && msg.reasoning.is_empty() && !*app.stop.peek() {
+                    if at_length && resp.rest && !msg.error { balance_ended(&chat_id, &mut msg) }
+                    if !overflow && msg.content.is_empty() && msg.reasoning.is_empty() && !stop() {
                         msg.error = true;
                         msg.content = "No answer came back. Try again or pick another model.".into();
                     }
-                    // An encrypted answer is checked against the attestation it was sent to.
-                    if ended && !msg.error && !*app.stop.peek() && let Some(sealed) = resp.sealed.take() && let Some(r) = resp.receipt.take() {
+                    if ended && !msg.error && !stop() && let Some(sealed) = resp.sealed.take() && let Some(r) = resp.receipt.take() {
                         msg.tee.push(crate::tee::Step { receipt: r.clone(), encrypted: true, ..Default::default() });
                         checked = Some((r, resp.route.take(), std::mem::take(&mut resp.raw), sealed));
                     }
@@ -1434,19 +1574,26 @@ fn run_with(mut app: App, follow: Option<String>) {
             }
             break;
         }
+        let still_active = app.runs.write().remove(&chat_id).is_some();
+        app.set_waiting(&chat_id, false);
+        forget_pending(&chat_id);
+        app.sync_working();
+        if !still_active {
+            return;
+        }
         if !msg.content.is_empty() || !msg.reasoning.is_empty() {
-            app.conv.write().messages.push(msg);
+            if let Some(updated) = mutate_conv(app, &chat_id, |c| {
+                c.messages.push(msg);
+            }) {
+                save_conv(app, &updated, false);
+            }
+        } else if let Some(c) = read_conv(app, &chat_id) {
+            save_conv(app, &c, false);
         }
-        app.live.set(None);
-        js("document.body.dataset.working = 0; const f = document.getElementById('follow'); if (f) f.hidden = true");
-        crate::working(app, false);
-        save(app);
-        forget_pending();
         if let Some((receipt, route, raw, sealed)) = checked {
-            crate::tee::check(app, chat_id, model, receipt, route, raw, sealed);
+            crate::tee::check(app, chat_id.clone(), model, receipt, route, raw, sealed);
         }
-        // On a private session an encrypted reply is paid by the chat's session too.
-        app.after_reply(cost, false);
+        app.after_reply_for(&chat_id, cost, false);
     });
 }
 
@@ -1461,7 +1608,8 @@ pub const NEEDS_CONSENT: &str = "Nothing was sent: agree to sending your chats t
 pub fn needs_consent() -> bool { crate::IOS && !store::load::<bool>(AI_CONSENT) }
 
 fn send(mut app: App, text: String) {
-    if app.live.peek().is_some() || (text.trim().is_empty() && app.attach.peek().is_empty() && app.docs.peek().is_empty()) {
+    let chat_id = app.conv.peek().id.clone();
+    if app.runs.peek().contains_key(&chat_id) || (text.trim().is_empty() && app.attach.peek().is_empty() && app.docs.peek().is_empty()) {
         return;
     }
     let images = std::mem::take(&mut *app.attach.write());
@@ -1482,7 +1630,8 @@ fn send(mut app: App, text: String) {
 /// The suggestion under reply `i` taken: its model is chosen and asked the newest question again,
 /// as a new message.
 fn ask_instead(mut app: App, i: usize, model: &str) {
-    if app.live.peek().is_some() { return }
+    let chat_id = app.conv.peek().id.clone();
+    if app.runs.peek().contains_key(&chat_id) { return }
     let text = {
         let mut c = app.conv.write();
         if let Some(m) = c.messages.get_mut(i) { m.suggest = None }
@@ -1726,9 +1875,8 @@ pub const IMAGES_NOT_SUPPORTED: &str = "This model does not support images.";
 #[component]
 fn MessageList() -> Element {
     let app = use_context::<App>();
-    let is_streaming = use_memo(move || app.live.read().is_some());
-    let streaming = is_streaming();
     let c = app.conv.read();
+    let streaming = app.runs.read().contains_key(&c.id);
     let n = c.messages.len();
     rsx! {
         if n == 0 && !streaming {
@@ -1763,10 +1911,10 @@ fn MessageList() -> Element {
 #[component]
 fn LiveMsgView() -> Element {
     let app = use_context::<App>();
-    let live = app.live.read().clone();
     let conv_id = use_memo(move || app.conv.read().id.clone());
     let msg_idx = use_memo(move || app.conv.read().messages.len());
     let id = conv_id();
+    let live = app.runs.read().get(&id).map(|r| r.msg.clone());
     let n = msg_idx();
     rsx! {
         if let Some(m) = live {
@@ -1782,9 +1930,11 @@ pub fn ChatView() -> Element {
     let mut has_text = use_signal(|| false);
     // The + menu in the message box (Attach files, Tools, Code), as on the web.
     let mut menu = use_signal(|| false);
-    let is_streaming = use_memo(move || app.live.read().is_some());
+    let conv_id = use_memo(move || app.conv.read().id.clone());
     let is_temp = use_memo(move || app.conv.read().temp);
-    let streaming = is_streaming();
+    let cid = conv_id();
+    let streaming = app.runs.read().contains_key(&cid);
+    let is_waiting = app.waiting.read().contains(&cid);
     let model = app.settings.read().model.clone();
     // Code works in an encrypted chat (it runs on the phone); server-run tools don't
     // (api::ENCRYPTED_SERVER_TOOLS), unless they run in the sealed VM (code::sealed_on): else the
@@ -1837,7 +1987,7 @@ pub fn ChatView() -> Element {
                 MessageList {}
                 LiveMsgView {}
             }
-            if *app.waiting.read() {
+            if is_waiting {
                 div { class: "waiting", "Waiting for Obscurify. This picks up by itself." }
             }
             if let Some(at) = *crate::private::REFILLING.read() {
@@ -1932,7 +2082,7 @@ pub fn ChatView() -> Element {
                         }
                     }
                     if streaming {
-                        button { class: "send stop", aria_label: "Stop", onclick: move |_| stop_answer(app),
+                        button { class: "send stop", aria_label: "Stop", onclick: move |_| { let id = app.conv.peek().id.clone(); stop_chat(app, &id); },
                             svg { view_box: "0 0 24 24", width: "18", height: "18", rect { x: "5", y: "5", width: "14", height: "14", rx: "2", fill: "currentColor" } }
                         }
                     } else {
@@ -2130,6 +2280,7 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
                     }
                     // Back to the question this answered: later messages go, as on the web.
                     button { class: "bare", onclick: move |_| {
+                        if app.runs.peek().contains_key(&app.conv.peek().id) { return }
                         let u = app.conv.peek().messages.iter().take(i).rposition(|m| m.role == "user");
                         let Some(u) = u else { return };
                         let q = { let mut c = app.conv.write(); let q = c.messages[u].clone(); c.messages.truncate(u); if c.compaction.as_ref().is_some_and(|k| k.through >= u) { c.compaction = None } q };
@@ -2406,11 +2557,33 @@ fn Drawer() -> Element {
     let q = app.find.read().clone();
     let recent = *app.find_recent.read();
     let all_convs = app.convs.read().clone();
+    let running_ids: std::collections::HashSet<String> = app.runs.read().keys().cloned().collect();
+    let temp_rows: Vec<Meta> = {
+        let mut items = Vec::new();
+        let cur = app.conv.read();
+        if cur.temp && (!cur.messages.is_empty() || running_ids.contains(&cur.id)) {
+            items.push(Meta {
+                id: cur.id.clone(),
+                title: if cur.title.is_empty() { "Temporary chat".into() } else { cur.title.clone() },
+                updated: store::now(),
+            });
+        }
+        for (id, tc) in app.temp_convs.read().iter() {
+            if id != &cur.id && (!tc.messages.is_empty() || running_ids.contains(id)) {
+                items.push(Meta {
+                    id: id.clone(),
+                    title: if tc.title.is_empty() { "Temporary chat".into() } else { tc.title.clone() },
+                    updated: store::now(),
+                });
+            }
+        }
+        items
+    };
     let searching = !q.trim().is_empty();
     let rows: Vec<(Meta, Option<crate::search::Hit>)> = if searching {
         query_drawer(app, &all_convs, &q, recent).into_iter().map(|(m, h)| (m, Some(h))).collect()
     } else {
-        all_convs.iter().cloned().map(|m| (m, None)).collect()
+        temp_rows.into_iter().chain(all_convs.iter().cloned()).map(|m| (m, None)).collect()
     };
     use crate::tor::Status;
     let tor = TOR.read().clone();
@@ -2523,50 +2696,43 @@ fn Drawer() -> Element {
                 }
             }
             div { class: "scroll", style: "padding: 0",
-                if all_convs.is_empty() { p { class: "muted", style: "padding: 16px", if crate::sync::arriving() { "Loading chats…" } else { "No chats yet" } } }
+                if rows.is_empty() && all_convs.is_empty() { p { class: "muted", style: "padding: 16px", if crate::sync::arriving() { "Loading chats…" } else { "No chats yet" } } }
                 else if searching && rows.is_empty() { p { class: "muted", style: "padding: 16px", "No chats match" } }
                 for (m, hit) in rows {
-                    div { key: "{m.id}", class: if m.id == current { "item on" } else { "item" },
-                        div {
-                            class: "grow",
-                            "data-ctx": "1",
-                            oncontextmenu: { let id = m.id.clone(); let t = m.title.clone(); move |e| {
-                                e.prevent_default();
-                                *rename_draft.peek().borrow_mut() = t.clone();
-                                renaming.set(Some(id.clone()));
-                            } },
-                            onclick: { let id = m.id.clone(); let jump = hit.clone(); move |_| {
-                                let id = id.clone();
-                                let jump = jump.clone();
-                                after_answer(app, move |mut app| {
-                                    if app.live.peek().is_none() {
-                                        let conv = Conv::load(&id);
-                                        restore_conv_model(app, &conv);
-                                        app.conv.set(conv);
-                                        if let Some(h) = &jump {
-                                            let idx = h.msg_idx.map_or(-1i64, |i| i as i64);
-                                            let find_js = serde_json::to_string(&h.find).unwrap_or_else(|_| "\"\"".into());
-                                            if idx >= 0 || !h.find.is_empty() {
-                                                js(&format!("window.obsJump && obsJump({idx}, {find_js})"));
-                                            }
+                    {
+                        let is_busy = running_ids.contains(&m.id);
+                        rsx! {
+                            div { key: "{m.id}", class: if m.id == current { "item on" } else { "item" },
+                                div {
+                                    class: "grow",
+                                    "data-ctx": "1",
+                                    oncontextmenu: { let id = m.id.clone(); let t = m.title.clone(); move |e| {
+                                        e.prevent_default();
+                                        *rename_draft.peek().borrow_mut() = t.clone();
+                                        renaming.set(Some(id.clone()));
+                                    } },
+                                    onclick: { let id = m.id.clone(); let jump = hit.clone(); move |_| {
+                                        open_chat(app, &id, jump.clone());
+                                        app.overlay.set(Overlay::None)
+                                    } },
+                                    div { class: "item-title", "{m.title}" }
+                                    if let Some(ref h) = hit {
+                                        if !h.snip.is_empty() {
+                                            span { class: "snip", if h.you { "You: {h.snip}" } else { "{h.snip}" } }
                                         }
                                     }
-                                });
-                                app.overlay.set(Overlay::None)
-                            } },
-                            div { class: "item-title", "{m.title}" }
-                            if let Some(ref h) = hit {
-                                if !h.snip.is_empty() {
-                                    span { class: "snip", if h.you { "You: {h.snip}" } else { "{h.snip}" } }
+                                    div { class: "when-row",
+                                        span { class: "when", {ago(m.updated)} }
+                                        if is_busy { span { class: "busy-dot", aria_label: "Answering" } }
+                                    }
+                                }
+                                if confirm.read().as_deref() == Some(&m.id) {
+                                    button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { *rename_draft.peek().borrow_mut() = t.clone(); renaming.set(Some(id.clone())); confirm.set(None) } }, "Rename" }
+                                    button { class: "danger", style: "padding: 4px 10px", onclick: { let id = m.id.clone(); move |_| { delete(app, &id); confirm.set(None) } }, "Delete" }
+                                } else {
+                                    button { class: "bare", onclick: { let id = m.id.clone(); move |_| confirm.set(Some(id.clone())) }, "✕" }
                                 }
                             }
-                            span { class: "when", {ago(m.updated)} }
-                        }
-                        if confirm.read().as_deref() == Some(&m.id) {
-                            button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { *rename_draft.peek().borrow_mut() = t.clone(); renaming.set(Some(id.clone())); confirm.set(None) } }, "Rename" }
-                            button { class: "danger", style: "padding: 4px 10px", onclick: { let id = m.id.clone(); move |_| { delete(app, &id); confirm.set(None) } }, "Delete" }
-                        } else {
-                            button { class: "bare", onclick: { let id = m.id.clone(); move |_| confirm.set(Some(id.clone())) }, "✕" }
                         }
                     }
                 }

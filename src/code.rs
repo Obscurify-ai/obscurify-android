@@ -22,7 +22,7 @@ use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use futures_util::{StreamExt, future::{self, Either}};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_STEPS: usize = 100;
@@ -269,9 +269,14 @@ pub struct Run {
 
 // ---- the sandbox ----
 
-/// Where MainActivity's sandbox messages go (`obsSandbox` in the bridge): the running reply.
+/// Where MainActivity's sandbox messages go (`obsSandbox` in the bridge): the running `execute()`.
 static EVENTS: Mutex<Option<futures_channel::mpsc::UnboundedSender<Value>>> = Mutex::new(None);
 static READY: AtomicBool = AtomicBool::new(false);
+/// Serializes only WebView `run_code` execution; model streaming and tools run concurrently.
+fn sandbox_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 /// A message from the sandbox (JSON text), from the bridge.
 pub fn on_sandbox(text: &str) {
@@ -306,7 +311,7 @@ async fn next(rx: &mut UnboundedReceiver<Value>, ms: u32) -> Option<Value> {
 }
 
 /// Starts the sandbox if it isn't running and waits for it to be ready.
-async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, stop: &impl Fn() -> bool) -> Result<(), String> {
+async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, chat: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     if code_blocked() {
         return Err(TOR_NO_CODE.into());
     }
@@ -314,9 +319,6 @@ async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, stop: &
         return Ok(());
     }
     start(base);
-    // The sandbox's pages come from the server, so with no connection it keeps trying. With the
-    // server reachable, MAX_LOST_WAITS restarts (~2 min) and it stops with an error instead: a
-    // sandbox that won't start used to hold the chat on "Waiting for Obscurify" for good.
     let mut asked = crate::store::now();
     let mut restarts = 0u32;
     while !stop() {
@@ -324,23 +326,23 @@ async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, stop: &
             && v["type"] == "ready"
         {
             READY.store(true, Ordering::SeqCst);
-            crate::flag(app.waiting, false);
+            app.set_waiting(chat, false);
             return Ok(());
         }
         if crate::store::now() - asked > 20_000 {
             if api::reachable().await {
                 restarts += 1;
                 if restarts > MAX_LOST_WAITS {
-                    crate::flag(app.waiting, false);
+                    app.set_waiting(chat, false);
                     return Err("The code sandbox would not start. Closing and reopening the app restarts it.".into());
                 }
             }
-            crate::flag(app.waiting, true);
+            app.set_waiting(chat, true);
             asked = crate::store::now();
             start(base);
         }
     }
-    crate::flag(app.waiting, false);
+    app.set_waiting(chat, false);
     Err("Stopped by the user.".into())
 }
 
@@ -359,6 +361,7 @@ struct Turn {
     /// An encrypted chat: a tool call never goes to the server.
     encrypted: bool,
     chat: String,
+    stop: Arc<AtomicBool>,
     app: App,
 }
 
@@ -435,23 +438,23 @@ pub const MAX_LOST_WAITS: u32 = 6;
 
 /// Whether to wait and try again, and waits if so: always while `offline`, otherwise up to
 /// MAX_LOST_WAITS times (counted in `waits`).
-pub async fn wait_again(app: App, delay: &mut u32, waits: &mut u32, offline: bool) -> bool {
+pub async fn wait_again(app: App, chat: &str, delay: &mut u32, waits: &mut u32, offline: bool, stop: &(dyn Fn() -> bool + Sync)) -> bool {
     if !offline {
         if *waits >= MAX_LOST_WAITS {
-            crate::flag(app.waiting, false);
+            app.set_waiting(chat, false);
             return false;
         }
         *waits += 1;
     }
-    crate::flag(app.waiting, true);
-    wait_a_bit(app, delay).await;
+    app.set_waiting(chat, true);
+    wait_a_bit(delay, stop).await;
     true
 }
 
 /// Waits out a pause before trying again, without holding up Stop. Grows up to 15 seconds.
-pub async fn wait_a_bit(app: App, delay: &mut u32) {
+pub async fn wait_a_bit(delay: &mut u32, stop: &(dyn Fn() -> bool + Sync)) {
     let mut left = *delay;
-    while left > 0 && !*app.stop.peek() {
+    while left > 0 && !stop() {
         crate::sleep(left.min(500)).await;
         left = left.saturating_sub(500);
     }
@@ -459,49 +462,46 @@ pub async fn wait_a_bit(app: App, delay: &mut u32) {
 }
 
 /// A tool call to the server: the signed-in route, or the guest one; or to the sealed tool VM when
-/// that's on (`sealed.rs`), which never falls back to the server. A lost connection doesn't fail
-/// it: it waits and asks again until the answer comes. A paid call carries a request id, so the
-/// server runs it once however many times it's asked, and it's safe to ask again.
+/// that's on (`sealed.rs`), which never falls back to the server.
 async fn tool_post(t: &Turn, path: &str, body: &Value, timeout: u64) -> Result<Value, String> {
     if t.sealed {
-        return crate::sealed::call(t.app, &t.chat, path, body, timeout).await;
+        return crate::sealed::call(t.app, &t.chat, path, body, timeout, t.stop.clone()).await;
     }
     // An encrypted chat never hands a tool's arguments to the server.
     if t.encrypted && !api::ENCRYPTED_SERVER_TOOLS {
         return Err("Tools are not available right now.".into());
     }
     let app = t.app;
+    let stop_flag = t.stop.clone();
+    let stop = move || stop_flag.load(Ordering::SeqCst);
     let mut delay = 1000;
     let mut waits = 0;
     let mut limited_since = None;
     loop {
         let r = if api::has_session() {
-            api::web_post(&format!("/web/tools{path}"), body, timeout).await
+            api::web_post_on_until(&format!("/web/tools{path}"), body, timeout, Some(&t.chat), &stop).await
         } else {
             api::guest_post(&format!("/anon/tools{path}"), body, timeout).await
         };
-        // Busy: nothing ran. It's waited out for two minutes, since it may not pass by itself.
         if let Err(e) = &r && api::status_of(e).0 == 429 {
             let since = *limited_since.get_or_insert_with(crate::store::now);
             if crate::store::now() - since > TOOL_BUSY_MS {
-                crate::flag(app.waiting, false);
+                app.set_waiting(&t.chat, false);
                 return Err("Tools are busy right now (asked for 2 minutes). Use another way, or carry on without it.".into());
             }
         }
         match r {
-            // A paid call's 503 means the tool itself timed out and may have charged: not repeated.
-            Err(e) if api::transient(&e) && !(path == "/call" && api::status_of(&e).0 == 503) && !*app.stop.peek() => {
-                // A rate limit has its own limit above; no answer at all is a lost connection.
+            Err(e) if api::transient(&e) && !(path == "/call" && api::status_of(&e).0 == 503) && !stop() => {
                 let status = api::status_of(&e).0;
                 if status == 429 {
-                    crate::flag(app.waiting, true);
-                    wait_a_bit(app, &mut delay).await;
-                } else if !wait_again(app, &mut delay, &mut waits, status == 0).await {
+                    app.set_waiting(&t.chat, true);
+                    wait_a_bit(&mut delay, &stop).await;
+                } else if !wait_again(app, &t.chat, &mut delay, &mut waits, status == 0, &stop).await {
                     return Err(format!("The tool request kept failing ({}). Try again later, or carry on without it.", api::msg(e)));
                 }
             }
             other => {
-                crate::flag(app.waiting, false);
+                app.set_waiting(&t.chat, false);
                 return other.map_err(api::msg);
             }
         }
@@ -617,14 +617,35 @@ async fn direct(name: &str, raw: &str, msg: &mut Msg, t: &mut Turn, show: &mut i
 }
 
 /// Runs one piece of code, answering its tool calls; `show` redraws the reply.
-async fn execute(rx: &mut UnboundedReceiver<Value>, msg: &mut Msg, t: &mut Turn, base: &str, stop: impl Fn() -> bool, show: &mut impl FnMut(&Msg)) -> String {
+async fn execute(msg: &mut Msg, t: &mut Turn, base: &str, stop: &(dyn Fn() -> bool + Sync), show: &mut impl FnMut(&Msg)) -> String {
+    let lock = sandbox_lock();
+    let _guard = loop {
+        if stop() {
+            let r = msg.runs.last_mut().unwrap();
+            r.done = true;
+            r.error = "Stopped by the user.".into();
+            r.status = "Error".into();
+            return "Run failed.\n\nerror:\nStopped by the user.".into();
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(200), lock.lock()).await {
+            Ok(g) => break g,
+            Err(_) => continue,
+        }
+    };
+    struct EventsClear;
+    impl Drop for EventsClear {
+        fn drop(&mut self) { *EVENTS.lock().unwrap() = None; }
+    }
+    let (tx, mut rx) = unbounded();
+    *EVENTS.lock().unwrap() = Some(tx);
+    let _events = EventsClear;
     let started = crate::store::now();
     let run_id = started;
     let (language, code) = {
         let r = msg.runs.last().unwrap();
         (r.language.clone(), r.code.clone())
     };
-    if let Err(e) = ensure(rx, base, t.app, &stop).await {
+    if let Err(e) = ensure(&mut rx, base, t.app, &t.chat, stop).await {
         let r = msg.runs.last_mut().unwrap();
         r.done = true;
         r.error = e.clone();
@@ -651,7 +672,7 @@ async fn execute(rx: &mut UnboundedReceiver<Value>, msg: &mut Msg, t: &mut Turn,
             result = Some(Err(format!("Timed out after {} seconds. The sandbox was restarted, so Python state was lost.", RUN_TIMEOUT_MS / 1000)));
             break;
         }
-        let Some(ev) = next(rx, 500).await else { continue };
+        let Some(ev) = next(&mut rx, 500).await else { continue };
         if ev["type"] == "fatal" {
             READY.store(false, Ordering::SeqCst);
             result = Some(Err(ev["message"].as_str().unwrap_or("The sandbox crashed.").to_string()));
@@ -732,10 +753,11 @@ pub(crate) fn clip_middle(s: &str, max: usize) -> String {
     format!("{}\n… [{} characters cut] …\n{}", chars[..head].iter().collect::<String>(), chars.len() - max, chars[chars.len() - tail..].iter().collect::<String>())
 }
 
-/// One Code Mode reply, streamed into `live`, then appended to the chat.
+/// One Code Mode reply, streamed into `runs[chat_id]`, then appended to that chat.
 /// Picks up the last answer from what it got done, instead of asking again from the start.
 pub fn resume(mut app: App) {
-    if app.live.peek().is_some() {
+    let chat_id = app.conv.peek().id.clone();
+    if app.runs.peek().contains_key(&chat_id) {
         return;
     }
     let model = app.settings.peek().model.clone();
@@ -746,8 +768,8 @@ pub fn resume(mut app: App) {
     prev.content.clear();
     prev.reasoning.clear();
     prev.interrupted.clear();
-    prev.model = model;
-    turn(app, Some(prev));
+    prev.model = model.clone();
+    turn_following(app, Some(chat_id), Some(model), Some(prev), None);
 }
 
 /// Retries a step that failed, unless asking again can't help.
@@ -789,13 +811,13 @@ fn tail(trace: &[Value], budget: u64) -> Vec<Value> {
 /// has the same prefix and tools as the step it follows, so it reads from the cache. False if no
 /// usable summary came back: nothing has changed then, and the run carries on appending.
 #[allow(clippy::too_many_arguments)]
-async fn compact(mut app: App, setup: &Setup, model: &str, context: u64, shrink: bool, history: &mut Vec<Value>, trace: &mut Vec<Value>, msg: &mut Msg, t: &mut Turn, stop: &impl Fn() -> bool) -> bool {
+async fn compact(app: App, chat_id: &str, setup: &Setup, model: &str, context: u64, shrink: bool, history: &mut Vec<Value>, trace: &mut Vec<Value>, msg: &mut Msg, t: &mut Turn, stop: &(dyn Fn() -> bool + Sync)) -> bool {
     let sent: Vec<Value> = history.iter().chain(trace.iter()).cloned().collect();
     // Too big for one summary request (or already refused as too long): summarize it in chunks
     // that each fit (compact.rs), so a history of any length compacts.
     let big = shrink || crate::compact::tokens(&sent) as f64 > 0.5 * context as f64;
     let summary = if big {
-        match crate::compact::summarize(model, &sent, context, stop, &mut |_, _| {}).await {
+        match crate::compact::summarize(chat_id, model, &sent, context, stop, &mut |_, _| {}).await {
             Ok(s) => s,
             Err(_) => return false,
         }
@@ -808,25 +830,25 @@ async fn compact(mut app: App, setup: &Setup, model: &str, context: u64, shrink:
         let mut retries = 0;
         loop {
             let mut out = Msg::default();
-            let r = chat::stream(&body, &mut out, stop, &mut |_: &Msg| {}, None).await;
+            let r = chat::stream(chat_id, &body, &mut out, stop, &mut |_: &Msg| {}, None).await;
             if let Ok(s) = &r {
                 t.spent += s.cost;
                 msg.spent = t.spent;
             }
             match r {
                 Ok(s) if !s.cut => {
-                    crate::flag(app.waiting, false);
+                    app.set_waiting(chat_id, false);
                     break chat::answer_text(&out.content);
                 }
                 other => {
                     let e = other.err().unwrap_or_else(|| "The connection dropped.".into());
-                    if stop() { crate::flag(app.waiting, false); return false }
+                    if stop() { app.set_waiting(chat_id, false); return false }
                     if (e == api::OFFLINE || e == api::UNAVAILABLE || e.contains("connection dropped"))
-                        && wait_again(app, &mut delay, &mut waits, e == api::OFFLINE).await
+                        && wait_again(app, chat_id, &mut delay, &mut waits, e == api::OFFLINE, stop).await
                     {
                         continue;
                     }
-                    crate::flag(app.waiting, false);
+                    app.set_waiting(chat_id, false);
                     if retries >= MAX_RETRIES || !worth_retrying(&e) { return false }
                     retries += 1;
                     sleep(1500 * retries).await;
@@ -839,18 +861,18 @@ async fn compact(mut app: App, setup: &Setup, model: &str, context: u64, shrink:
     }
     let keep = (context as f64 * TAIL_SHARE) as u64;
     *trace = tail(trace, keep);
-    {
-        let mut c = app.conv.write();
-        // The request this answers stays word for word, with its attachments, unless it's huge.
+    let Some(updated) = chat::mutate_conv(app, chat_id, |c| {
         let n = c.messages.len();
         let through = match c.messages.iter().rposition(|m| m.role == "user") {
             Some(u) if estimate(&chat::wire(&c.messages[u..=u], model, true)) <= keep => u,
             _ => n,
         };
         c.compaction = Some(chat::Compaction { summary, through });
-    }
+    }) else {
+        return false;
+    };
     *history = vec![json!({"role": "system", "content": setup.system})];
-    history.extend(chat::api_history(&app.conv.peek(), model, true));
+    history.extend(chat::api_history(&updated, model, true));
     msg.compacted = true;
     true
 }
@@ -882,8 +904,8 @@ impl Setup {
 }
 
 /// On disk after every step: a killed app comes back to this, with Continue.
-fn checkpoint(app: App, msg: &Msg, trace: &[Value]) {
-    let mut c = app.conv.peek().clone();
+fn checkpoint(app: App, chat_id: &str, msg: &Msg, trace: &[Value]) {
+    let Some(mut c) = chat::read_conv(app, chat_id) else { return };
     if c.temp {
         return;
     }
@@ -895,39 +917,31 @@ fn checkpoint(app: App, msg: &Msg, trace: &[Value]) {
     crate::store::save(&format!("chat-{}.json", c.id), &c);
 }
 
-/// One answer: the model and its runs, step by step. `from` is an earlier attempt to continue.
-pub fn turn(app: App, from: Option<Msg>) { turn_following(app, from, None) }
-
-/// `turn`, whose first step is `follow`: the background reply the server kept writing for it while
-/// the app was closed.
-pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
+/// `turn_following`, whose first step may be `follow` (the background reply the server held).
+pub fn turn_following(mut app: App, chat_id: Option<String>, model: Option<String>, from: Option<Msg>, follow: Option<String>) {
     crate::chat::keep_offered(app);
-    // This chat's own private session (run_with sets it for plain chat).
-    crate::private::set_chat(&app.conv.peek().id);
-    let model = app.settings.peek().model.clone();
+    let chat_id = chat_id.unwrap_or_else(|| app.conv.peek().id.clone());
+    if app.runs.peek().contains_key(&chat_id) {
+        return;
+    }
+    let model = model.unwrap_or_else(|| app.settings.peek().model.clone());
     let cfg = app.code.peek().clone();
     let setup = Setup::new(&app, &cfg);
-    // With Tools off, code can't reach them either.
     let use_tools = tools_on(&app);
-    // Encrypted: each step sealed, tool calls written in the encrypted text with this chat's tag
-    // (made and saved with the chat now, before the first request).
     let encrypted = encrypted(&app);
-    let tool_text = encrypted.then(|| chat::tool_text(app));
-    let chat_id = app.conv.peek().id.clone();
-    if encrypted && !app.conv.peek().temp {
-        chat::save_chat(app);
+    let is_temp = chat::read_conv(app, &chat_id).is_some_and(|c| c.temp);
+    let tool_text = encrypted.then(|| chat::tool_text(app, &chat_id));
+    if encrypted && !is_temp && let Some(c) = chat::read_conv(app, &chat_id) {
+        chat::save_conv(app, &c, true);
     }
-    app.stop.set(false);
     let mut first = from.unwrap_or_else(|| Msg { role: "assistant".into(), model: model.clone(), ..Default::default() });
     first.runs.iter_mut().filter(|r| !r.done).for_each(|r| { r.done = true; r.status = "Cut off".into() });
     let mut trace: Vec<Value> = chat::sound_trace(&std::mem::take(&mut first.trace));
-    app.live.set(Some(first));
-    js("document.body.dataset.working = 1; const m = document.getElementById('msgs'); if (m) { m.dataset.pin = 1; m.scrollTop = m.scrollHeight }; window.android && android.keepAwake && android.keepAwake(true)");
-    crate::working(app, true);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    app.runs.write().insert(chat_id.clone(), crate::LiveRun { msg: first.clone(), stop: stop_flag.clone(), code: true });
+    app.sync_working();
     bg(async move {
-        let (tx, mut rx) = unbounded();
-        *EVENTS.lock().unwrap() = Some(tx);
-        let mut msg = app.live.peek().clone().unwrap();
+        let mut msg = first;
         let mut t = Turn {
             paid: use_tools && cfg.paid_tools,
             catalog: use_tools && cfg.catalog,
@@ -939,36 +953,39 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
             sealed: sealed_on(&app),
             encrypted,
             chat: chat_id.clone(),
+            stop: stop_flag.clone(),
             app,
         };
+        let Some(conv_start) = chat::read_conv(app, &chat_id) else {
+            app.runs.write().remove(&chat_id);
+            app.sync_working();
+            return;
+        };
         let mut history = vec![json!({"role": "system", "content": setup.system})];
-        history.extend(chat::api_history(&app.conv.peek(), &model, true));
+        history.extend(chat::api_history(&conv_start, &model, true));
         msg.spent = t.spent;
         let spent_before = t.spent;
         let context = app.models.peek().iter().find(|m| m.id == model).map(|m| m.context).filter(|c| *c > 0).unwrap_or(DEFAULT_CONTEXT);
         let mut drawn = 0i64;
+        let cid_show = chat_id.clone();
         let mut show = move |m: &Msg| {
             if crate::store::now() - drawn > 60 && !crate::backgrounded() {
                 drawn = crate::store::now();
                 let mut m = m.clone();
-                // A tool call in the making isn't for reading.
                 if let Some(at) = dsml_start(&m.content) { m.content.truncate(at) }
-                app.live.set(Some(m));
+                chat::update_live(app, &cid_show, m);
             }
         };
-        let stop = move || *app.stop.peek();
+        let stop = move || stop_flag.load(Ordering::SeqCst);
         let mut failure: Option<String> = None;
         let mut retries = 0u32;
         let mut wait_since: Option<i64> = None;
         let mut lost_waits = 0u32;
         let mut delay = 1000u32;
         let done_steps = msg.steps.max(trace.iter().filter(|m| m["tool_calls"].is_array()).count()).min(MAX_STEPS - 1);
-        // The tokens the last step used: what the next one starts from.
         let mut used: Option<u64> = None;
-        // Never in an encrypted chat: the summary would have to be read by the server.
         let mut compact_tries = if encrypted { MAX_COMPACT_TRIES } else { 0 };
         let mut overflowed = encrypted;
-        // Encrypted: each step's receipt is checked as soon as the step ends.
         let mut checks: Vec<chat::Checked> = vec![];
 
         let mut fed_back = 0u32;
@@ -981,12 +998,11 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
             }
             let all = |h: &[Value], tr: &[Value]| h.iter().chain(tr.iter()).cloned().collect::<Vec<_>>();
             if compact_tries < MAX_COMPACT_TRIES && used.unwrap_or_else(|| estimate(&all(&history, &trace))) as f64 >= COMPACT_AT * context as f64 && !stop() {
-                if compact(app, &setup, &model, context, false, &mut history, &mut trace, &mut msg, &mut t, &stop).await {
+                if compact(app, &chat_id, &setup, &model, context, false, &mut history, &mut trace, &mut msg, &mut t, &stop).await {
                     used = None;
-                    // Still over, with nothing left to summarize: don't do it again for nothing.
                     compact_tries = if estimate(&all(&history, &trace)) as f64 >= COMPACT_AT * context as f64 { MAX_COMPACT_TRIES } else { 0 };
-                    crate::draw(app.live, Some(msg.clone()));
-                    checkpoint(app, &msg, &trace);
+                    if !crate::away() { chat::update_live(app, &chat_id, msg.clone()); }
+                    checkpoint(app, &chat_id, &msg, &trace);
                 } else {
                     compact_tries += 1;
                 }
@@ -1002,9 +1018,9 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 msg.reasoning.clear();
                 msg.content.clear();
                 let following = follow.take();
-                let mut remembered = |id: &Option<String>, sealed: Option<&api::Sealed>| chat::remember_sealed(app, id, &model, true, sealed.cloned());
+                let mut remembered = |id: &Option<String>, sealed: Option<&api::Sealed>| chat::remember_sealed(&chat_id, is_temp, id, &model, true, sealed.cloned());
                 let enc = tool_text.as_ref().map(|tools| chat::Enc { tools, chat: &chat_id });
-                let out = chat::stream_noting(&body, &mut msg, &stop, &mut show, following, &mut remembered, enc).await.map(|mut s| {
+                let out = chat::stream_noting(&chat_id, &body, &mut msg, &stop, &mut show, following, &mut remembered, enc).await.map(|mut s| {
                     if let Some(c) = s.checked.take() {
                         msg.tee.push(crate::tee::Step { receipt: c.0.clone(), encrypted: true, ..Default::default() });
                         checks.push(c);
@@ -1016,8 +1032,7 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                     }
                     s
                 });
-                // The step is in: a reopened app goes on from the checkpoint, not from this reply.
-                chat::forget_pending();
+                chat::forget_pending(&chat_id);
                 let problem = match &out {
                     Err(e) => Some(e.clone()),
                     Ok(s) if s.cut => Some("The connection dropped.".to_string()),
@@ -1028,53 +1043,48 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                     msg.spent = t.spent;
                 }
                 if let Some(e) = problem {
-                    // Too long for the model: compact, once, and ask again.
                     if too_long(&e) && !overflowed && !stop() {
                         overflowed = true;
-                        if compact(app, &setup, &model, context, true, &mut history, &mut trace, &mut msg, &mut t, &stop).await {
+                        if compact(app, &chat_id, &setup, &model, context, true, &mut history, &mut trace, &mut msg, &mut t, &stop).await {
                             used = None;
                             body["messages"] = json!(all(&history, &trace));
-                            crate::draw(app.live, Some(msg.clone()));
-                            checkpoint(app, &msg, &trace);
+                            if !crate::away() { chat::update_live(app, &chat_id, msg.clone()); }
+                            checkpoint(app, &chat_id, &msg, &trace);
                             continue;
                         }
                     }
-                    // No connection: wait for it for as long as it takes. A server that answers but
-                    // keeps failing is waited on MAX_LOST_WAITS times, then reported with Continue.
                     let offline = e == api::OFFLINE;
                     let lost = offline || e == api::UNAVAILABLE || e.contains("connection dropped");
                     let lower = e.to_lowercase();
                     let limited = lower.contains("rate limit") || lower.contains("too many requests");
                     let since = *wait_since.get_or_insert_with(crate::store::now);
                     if limited && crate::store::now() - since < RATE_WAIT_MS && !stop() {
-                        crate::flag(app.waiting, true);
-                        wait_a_bit(app, &mut delay).await;
+                        app.set_waiting(&chat_id, true);
+                        wait_a_bit(&mut delay, &stop).await;
                         continue;
                     }
-                    if lost && !stop() && wait_again(app, &mut delay, &mut lost_waits, offline).await {
+                    if lost && !stop() && wait_again(app, &chat_id, &mut delay, &mut lost_waits, offline, &stop).await {
                         continue;
                     }
                     let e = if lost && !offline { format!("Obscurify kept failing to answer this chat ({e}). Your chat is kept: press Continue to try again, or switch models.") } else { e };
-                    crate::flag(app.waiting, false);
-                    // The tool results are safe in `trace`: only this one step is asked again.
+                    app.set_waiting(&chat_id, false);
                     if !lost && retries < MAX_RETRIES && worth_retrying(&e) && !stop() {
                         retries += 1;
                         crate::sleep(1500 * retries).await;
                         continue;
                     }
-                    // Still failing: the model hears about it and can do something different.
                     if !lost && !limited && !trace.is_empty() && fed_back < MAX_FED_BACK && worth_retrying(&e) && !stop() {
                         fed_back += 1;
                         retries = 0;
                         trace.push(json!({"role": "user", "content": format!("The last request to the model failed with this error:\n\n{e}\n\nIf something you sent caused it, change that, and carry on.")}));
                         body["messages"] = json!(all(&history, &trace));
-                        checkpoint(app, &msg, &trace);
+                        checkpoint(app, &chat_id, &msg, &trace);
                         continue;
                     }
                     failure = Some(e);
                     break vec![];
                 }
-                crate::flag(app.waiting, false);
+                app.set_waiting(&chat_id, false);
                 wait_since = None;
                 delay = 1000;
                 let mut s = out.unwrap();
@@ -1082,13 +1092,9 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 for (receipt, route, raw, sealed) in checks.drain(..) {
                     crate::tee::check(app, chat_id.clone(), model.clone(), receipt, route, raw, sealed);
                 }
-                // Encrypted: a call the parser couldn't read comes back as invalid_tool_call, whose
-                // error goes to the model as the result so it writes it again (MAX_REPAIRS times;
-                // after that, or on the last step, the reply is taken as the answer).
                 if tool_text.is_some() && !s.tool_calls.is_empty() && s.tool_calls.iter().all(|c| c["function"]["name"] == INVALID_TOOL_CALL) {
                     if repairs >= MAX_REPAIRS || step + 1 >= MAX_STEPS { s.tool_calls.clear() } else { repairs += 1 }
                 }
-                // A tool call it wrote out but nobody can read: back to the model to make it properly.
                 if tool_text.is_none() && s.tool_calls.is_empty() && written_call(&msg.content) && repairs < MAX_REPAIRS && step + 1 < MAX_STEPS && !stop() {
                     repairs += 1;
                     trace.push(json!({"role": "assistant", "content": msg.content}));
@@ -1099,12 +1105,11 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                     }}));
                     msg.content.clear();
                     msg.steps = step + 1;
-                    checkpoint(app, &msg, &trace);
+                    checkpoint(app, &chat_id, &msg, &trace);
                     continue 'steps;
                 }
                 if s.tool_calls.is_empty() {
                     msg.details = s.details;
-                    // The model's own filter stopped it before it said anything: say so, not a blank reply.
                     if s.refused && msg.content.trim().is_empty() { msg.content = chat::DECLINED.into() }
                     break vec![];
                 }
@@ -1120,10 +1125,9 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 break;
             }
             retries = 0;
-            checkpoint(app, &msg, &trace);
+            checkpoint(app, &chat_id, &msg, &trace);
             let mut intro = std::mem::take(&mut msg.content);
             let mut thought = std::mem::take(&mut msg.reasoning);
-            // The step's direct tool calls share one run, as on the web.
             let mut tools_run: Option<usize> = None;
             for call in calls {
                 let id = call["id"].clone();
@@ -1136,12 +1140,11 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                 } else if !setup.names.iter().any(|n| n == name) {
                     format!("There is no tool named \"{name}\". The tools are: {}.", setup.names.join(", "))
                 } else if name != "run_code" {
-                    // Its chips go on this step's tools run, which has to be the last run.
                     if tools_run != Some(msg.runs.len().wrapping_sub(1)) {
                         msg.runs.push(Run { direct: true, intro: std::mem::take(&mut intro), reasoning: std::mem::take(&mut thought), ..Default::default() });
                         tools_run = Some(msg.runs.len() - 1);
                     }
-                    crate::draw(app.live, Some(msg.clone()));
+                    if !crate::away() { chat::update_live(app, &chat_id, msg.clone()); }
                     let out = direct(name, raw, &mut msg, &mut t, &mut show).await;
                     let r = msg.runs.last_mut().unwrap();
                     r.done = true;
@@ -1158,19 +1161,24 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
                         status: "Running…".into(),
                         ..Default::default()
                     });
-                    crate::draw(app.live, Some(msg.clone()));
-                    execute(&mut rx, &mut msg, &mut t, &cfg.base, stop, &mut show).await
+                    if !crate::away() { chat::update_live(app, &chat_id, msg.clone()); }
+                    execute(&mut msg, &mut t, &cfg.base, &stop, &mut show).await
                 };
                 trace.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
-                crate::draw(app.live, Some(msg.clone()));
-                checkpoint(app, &msg, &trace);
+                if !crate::away() { chat::update_live(app, &chat_id, msg.clone()); }
+                checkpoint(app, &chat_id, &msg, &trace);
             }
             if stop() {
                 break;
             }
         }
-        *EVENTS.lock().unwrap() = None;
-        if *app.waiting.peek() { crate::flag(app.waiting, false) }
+        let still_active = app.runs.write().remove(&chat_id).is_some();
+        app.set_waiting(&chat_id, false);
+        chat::forget_pending(&chat_id);
+        app.sync_working();
+        if !still_active {
+            return;
+        }
         if let Some(e) = failure {
             if msg.content.is_empty() && msg.runs.is_empty() && trace.is_empty() {
                 msg.error = true;
@@ -1184,14 +1192,15 @@ pub fn turn_following(mut app: App, from: Option<Msg>, follow: Option<String>) {
         }
         msg.trace = trace;
         if !msg.content.is_empty() || !msg.runs.is_empty() || !msg.interrupted.is_empty() {
-            app.conv.write().messages.push(msg);
+            if let Some(updated) = chat::mutate_conv(app, &chat_id, |c| {
+                c.messages.push(msg);
+            }) {
+                chat::save_conv(app, &updated, false);
+            }
+        } else if let Some(c) = chat::read_conv(app, &chat_id) {
+            chat::save_conv(app, &c, false);
         }
-        chat::forget_pending();
-        app.live.set(None);
-        js("document.body.dataset.working = 0; const f = document.getElementById('follow'); if (f) f.hidden = true; window.android && android.keepAwake && android.keepAwake(false)");
-        crate::working(app, false);
-        chat::save_chat(app);
-        app.after_reply(t.spent - spent_before, false);
+        app.after_reply_for(&chat_id, t.spent - spent_before, false);
     });
 }
 

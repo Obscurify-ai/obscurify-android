@@ -326,19 +326,27 @@ pub async fn guest_post(path: &str, body: &Value, timeout: u64) -> Result<Value,
     if (200..300).contains(&status) { Ok(v) } else { Err(format!("{status}\u{1}{}", error_text(status, &v, &text))) }
 }
 
-/// The conversation the server holds for us (in memory, up to an hour): the rev to continue and
-/// each message as we sent it. A request whose messages start with those sends only the rest.
-static THREAD: Mutex<Option<(String, Vec<String>)>> = Mutex::new(None);
+/// Per-chat conversations the server holds for us (in memory, up to an hour): the rev to continue
+/// and each message as we sent it. A request whose messages start with those sends only the rest.
+type ThreadMap = std::collections::HashMap<String, (String, Vec<String>)>;
+
+fn threads() -> &'static Mutex<ThreadMap> {
+    static T: OnceLock<Mutex<ThreadMap>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(ThreadMap::new()))
+}
 /// A rev the server no longer holds: send the whole conversation again.
 const THREAD_EXPIRED: &str = "\u{1}thread_expired";
 
-/// `body` as sent on the held thread, and what it stands for once sent.
-fn thread_body(body: &Value) -> (Value, Vec<String>) {
+pub fn forget_thread(chat_id: &str) { threads().lock().unwrap().remove(chat_id); }
+pub fn forget_all_threads() { threads().lock().unwrap().clear(); }
+
+/// `body` as sent on chat `chat_id`'s held thread, and what it stands for once sent.
+fn thread_body(chat_id: &str, body: &Value) -> (Value, Vec<String>) {
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
     let sent: Vec<String> = messages.iter().map(|m| m.to_string()).collect();
     let mut out = body.clone();
     out["thread"] = json!({});
-    if let Some((rev, held)) = THREAD.lock().unwrap().as_ref()
+    if let Some((rev, held)) = threads().lock().unwrap().get(chat_id)
         && held.len() <= sent.len() && held[..] == sent[..held.len()]
     {
         out["messages"] = Value::Array(messages[held.len()..].to_vec());
@@ -368,9 +376,9 @@ pub fn play_guard(body: &mut Value) {
     m.insert(0, json!({"role": "system", "content": PLAY_GUARD}));
 }
 
-/// Starts a streamed chat completion (`/web/chat/completions`, every plan). Returns the open
-/// response; the caller reads its SSE body. Sends only what the server doesn't already hold.
-pub async fn chat(body: &Value) -> Result<ReplyStream, String> {
+/// Starts a streamed chat completion (`/web/chat/completions`, every plan) for `chat_id`. Returns
+/// the open response; the caller reads its SSE body. Sends only what the server doesn't already hold.
+pub async fn chat(chat_id: &str, body: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<ReplyStream, String> {
     consent()?;
     let mut body = body.clone();
     play_guard(&mut body);
@@ -380,20 +388,23 @@ pub async fn chat(body: &Value) -> Result<ReplyStream, String> {
         body["background"] = json!(true);
     }
     let body = &body;
-    let (threaded, sent) = thread_body(body);
-    let r = match post_chat(&threaded).await {
+    let (threaded, sent) = thread_body(chat_id, body);
+    let r = match post_chat(chat_id, &threaded, stop).await {
         Err(e) if e == THREAD_EXPIRED => {
-            *THREAD.lock().unwrap() = None;
+            threads().lock().unwrap().remove(chat_id);
             let mut whole = body.clone();
             whole["thread"] = json!({});
-            post_chat(&whole).await
+            post_chat(chat_id, &whole, stop).await
         }
         other => other,
     }
     .map_err(|e| if e == THREAD_EXPIRED { error_text(409, &Value::Null, "") } else { e })?;
     let rev = r.headers().get("x-obscurify-thread").and_then(|v| v.to_str().ok()).map(str::to_string);
-    *THREAD.lock().unwrap() = rev.map(|rev| (rev, sent));
-    Ok(ReplyStream::new(r))
+    match rev {
+        Some(rev) => { threads().lock().unwrap().insert(chat_id.to_string(), (rev, sent)); }
+        None => { threads().lock().unwrap().remove(chat_id); }
+    }
+    Ok(ReplyStream::new_for(r, chat_id))
 }
 
 // ---- Encrypted mode ----------------------------------------------------------------------------
@@ -477,13 +488,13 @@ async fn verify_att(att: &str, nonce: &str) -> Result<obscurify_tee_verify::Atte
 /// plain text; the caller reads the calls back out of the answer. `chat`: the chat it's from. On a
 /// private session the attestation and the request go on that chat's session, and the request
 /// states its output limit.
-pub async fn chat_encrypted(body: &Value, tools: Option<&obscurify_tee_verify::tooltext::ToolText>, chat: &str) -> Result<ReplyStream, String> {
+pub async fn chat_encrypted(body: &Value, tools: Option<&obscurify_tee_verify::tooltext::ToolText>, chat: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<ReplyStream, String> {
     consent()?;
     let model = body["model"].as_str().unwrap_or_default().to_string();
     let states_limit = has_session() && crate::private::on();
     let mut tries = 0;
     loop {
-        match seal_and_send(body, tools, chat, states_limit).await {
+        match seal_and_send(body, tools, chat, states_limit, stop).await {
             Err(e) if states_limit && tries == 0 && let Some(n) = refused_limit(&e) => {
                 let mut limits = TEE_LIMITS.lock().unwrap();
                 limits.retain(|(m, _)| *m != model);
@@ -495,7 +506,7 @@ pub async fn chat_encrypted(body: &Value, tools: Option<&obscurify_tee_verify::t
     }
 }
 
-async fn seal_and_send(body: &Value, tools: Option<&obscurify_tee_verify::tooltext::ToolText>, chat: &str, states_limit: bool) -> Result<ReplyStream, String> {
+async fn seal_and_send(body: &Value, tools: Option<&obscurify_tee_verify::tooltext::ToolText>, chat: &str, states_limit: bool, stop: &(dyn Fn() -> bool + Sync)) -> Result<ReplyStream, String> {
     let model = body["model"].as_str().unwrap_or_default().to_string();
     let nonce = obscurify_tee_verify::new_nonce();
     let route = [("X-Obscurify-TEE-Route", E2EE_ROUTE.to_string())];
@@ -539,26 +550,26 @@ async fn seal_and_send(body: &Value, tools: Option<&obscurify_tee_verify::toolte
         (obscurify_tee_verify::e2ee::HEADER_MODEL_KEY, key),
         (obscurify_tee_verify::e2ee::HEADER_SIGNING_ALGO, obscurify_tee_verify::e2ee::SIGNING_ALGO.to_string()),
     ];
-    let r = post_raw_chat(sealed.body, &headers).await?;
-    let mut stream = ReplyStream::new(r);
+    let r = post_raw_chat(chat, sealed.body, &headers, stop).await?;
+    let mut stream = ReplyStream::new_for(r, chat);
     stream.sealed = Some(Sealed { secret: session.secret_hex(), attestation, nonce, plain: sealed.plain, chat: chat.to_string() });
     stream.session = Some(session);
     Ok(stream)
 }
 
 /// An encrypted answer the server is holding, read with the key the app kept for it.
-pub async fn follow_encrypted(id: &str, sealed: &Sealed) -> Result<ReplyStream, String> {
+pub async fn follow_encrypted(chat_id: &str, id: &str, sealed: &Sealed) -> Result<ReplyStream, String> {
     let session = obscurify_tee_verify::e2ee::Session::from_secret_hex(&sealed.secret).map_err(|e| e.to_string())?;
-    let mut stream = follow(id).await?;
+    let mut stream = follow(chat_id, id).await?;
     stream.session = Some(session);
     stream.sealed = Some(sealed.clone());
     Ok(stream)
 }
 
 /// A signed-in POST of `body` exactly as given (an encrypted request) to `/web/chat/completions`:
-/// on the chat's private session when they're on (as `post_private`), else with the cookie.
-async fn post_raw_chat(body: String, headers: &[(&str, String)]) -> Result<reqwest::Response, String> {
-    if let Some(r) = post_private(&body, headers).await {
+/// on chat `chat_id`'s private session when they're on (as `post_private`), else with the cookie.
+async fn post_raw_chat(chat_id: &str, body: String, headers: &[(&str, String)], stop: &(dyn Fn() -> bool + Sync)) -> Result<reqwest::Response, String> {
+    if let Some(r) = post_private(chat_id, &body, headers, stop).await {
         return r;
     }
     let mut tries = 0;
@@ -576,7 +587,7 @@ async fn post_raw_chat(body: String, headers: &[(&str, String)]) -> Result<reqwe
             return Ok(r);
         }
         let text = r.text().await.unwrap_or_default();
-        let m = chat_error(status, &text);
+        let m = chat_error(chat_id, status, &text);
         if status == 401 {
             expire();
             return Err(m);
@@ -608,8 +619,11 @@ pub fn kick() { KICK.notify_waiters() }
 /// The server sends a keepalive every 15 s: a connection with nothing for this long is dead.
 const FRESH: Duration = Duration::from_secs(20);
 
-/// The background answer being read now, so Stop can end it on the server too.
-static CURRENT: Mutex<Option<String>> = Mutex::new(None);
+/// Background answers being read now (`chat_id -> reply_id`), so Stop can end just one on the server.
+fn current_replies() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static C: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
 
 /// A streamed answer, read event by event. A signed-in answer runs on the server in the background
 /// (`X-Obscurify-Reply`), so a dropped or stalled connection is picked up again from the last whole
@@ -617,6 +631,7 @@ static CURRENT: Mutex<Option<String>> = Mutex::new(None);
 /// as it came, which is what a TEE receipt signs.
 pub struct ReplyStream {
     inner: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>>>>,
+    chat_id: Option<String>,
     pub id: Option<String>,
     /// TEE verification: the receipt that signs these bytes, and the route that answered.
     pub receipt: Option<String>,
@@ -641,12 +656,14 @@ fn header(r: &reqwest::Response, name: &str) -> Option<String> {
 }
 
 impl ReplyStream {
-    pub fn new(r: reqwest::Response) -> Self {
+    pub fn new_for(r: reqwest::Response, chat_id: &str) -> Self {
         let id = header(&r, "x-obscurify-reply");
-        if id.is_some() {
-            *CURRENT.lock().unwrap() = id.clone();
+        let cid = (!chat_id.is_empty()).then(|| chat_id.to_string());
+        if let (Some(cid), Some(rid)) = (&cid, &id) {
+            current_replies().lock().unwrap().insert(cid.clone(), rid.clone());
         }
         ReplyStream {
+            chat_id: cid,
             id,
             receipt: header(&r, "x-obscurify-tee-receipt"),
             route: header(&r, "x-obscurify-tee-route"),
@@ -692,10 +709,14 @@ impl ReplyStream {
 
     /// The next whole events, None at the end, or an error once the answer can't be had.
     /// `stop` ends a wait for the connection.
-    pub async fn next(&mut self, stop: &impl Fn() -> bool) -> Option<Result<Vec<u8>, String>> {
+    pub async fn next(&mut self, stop: &(impl Fn() -> bool + ?Sized)) -> Option<Result<Vec<u8>, String>> {
         let mut delay = 1000u64;
         let mut lost_since: Option<Instant> = None;
         loop {
+            if stop() {
+                self.finish();
+                return None;
+            }
             if let Some(e) = self.broken.take() {
                 self.finish();
                 return Some(Err(e));
@@ -707,6 +728,11 @@ impl ReplyStream {
                 got = tokio::time::timeout(STALL, futures_util::StreamExt::next(&mut self.inner)) => got.ok(),
                 // Back on screen or online: a connection that has gone quiet is given up now.
                 _ = KICK.notified() => { if self.heard.elapsed() < FRESH { continue } None }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if stop() { self.finish(); return None }
+                    if self.heard.elapsed() < STALL { continue }
+                    None
+                }
             };
             match got {
                 Some(Some(Ok(b))) => {
@@ -744,9 +770,11 @@ impl ReplyStream {
     }
 
     fn finish(&self) {
-        let mut c = CURRENT.lock().unwrap();
-        if c.is_some() && *c == self.id {
-            *c = None;
+        if let (Some(cid), Some(rid)) = (&self.chat_id, &self.id) {
+            let mut c = current_replies().lock().unwrap();
+            if c.get(cid).is_some_and(|cur| cur == rid) {
+                c.remove(cid);
+            }
         }
     }
 }
@@ -786,10 +814,10 @@ async fn follow_from(id: &str, after: usize) -> Result<reqwest::Response, String
 }
 
 /// An answer the server is holding, from its start: after the app was killed or closed.
-pub async fn follow(id: &str) -> Result<ReplyStream, String> {
+pub async fn follow(chat_id: &str, id: &str) -> Result<ReplyStream, String> {
     loop {
         match follow_from(id, 0).await {
-            Ok(r) => return Ok(ReplyStream::new(r)),
+            Ok(r) => return Ok(ReplyStream::new_for(r, chat_id)),
             Err(e) if e == REPLY_EXPIRED => return Err(e),
             Err(e) if status_of(&e).0 == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
             Err(e) => return Err(msg(e)),
@@ -797,9 +825,9 @@ pub async fn follow(id: &str) -> Result<ReplyStream, String> {
     }
 }
 
-/// Stops the answer being read now on the server: closing the connection no longer does.
-pub fn cancel_current() {
-    let Some(id) = CURRENT.lock().unwrap().take() else { return };
+/// Stops chat `chat_id`'s answer on the server: closing the connection no longer does.
+pub fn cancel_chat(chat_id: &str) {
+    let Some(id) = current_replies().lock().unwrap().remove(chat_id) else { return };
     dioxus::core::spawn_forever(async move {
         let _ = web_post(&format!("/web/replies/{id}/cancel"), &json!({}), 20).await;
     });
@@ -817,12 +845,12 @@ pub async fn web_get(path: &str, headers: &[(&str, String)], timeout: u64) -> Re
     Ok((status, text))
 }
 
-fn chat_error(status: u16, text: &str) -> String {
+fn chat_error(chat_id: &str, status: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     if status == 409 && v["code"] == "thread_expired" {
         return THREAD_EXPIRED.into();
     }
-    note_refusal(status, &v);
+    note_refusal_for(chat_id, status, &v);
     error_text(status, &v, text)
 }
 
@@ -830,12 +858,15 @@ fn chat_error(status: u16, text: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Refusal { TopUp, Upgrade }
 
-static REFUSAL: std::sync::Mutex<Option<Refusal>> = std::sync::Mutex::new(None);
+fn refusals() -> &'static Mutex<std::collections::HashMap<String, Refusal>> {
+    static R: OnceLock<Mutex<std::collections::HashMap<String, Refusal>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
 
 /// A chat request was refused: for want of credit (the server names `top_up_url`, or it is a
-/// 402 or `insufficient_quota`) or of a plan (`upgrade_url`), say so for `take_refusal`.
+/// 402 or `insufficient_quota`) or of a plan (`upgrade_url`), say so for `take_refusal_for`.
 /// A tool VM asking for a lease (`lease_needed`) is answered and asked again, never this.
-pub fn note_refusal(status: u16, v: &Value) {
+pub fn note_refusal_for(chat_id: &str, status: u16, v: &Value) {
     let e = if v["error"].is_object() { &v["error"] } else { v };
     if e["code"] == "lease_needed" || v["code"] == "lease_needed" {
         return;
@@ -847,20 +878,20 @@ pub fn note_refusal(status: u16, v: &Value) {
     } else {
         None
     };
-    if let Some(r) = found { note(r) }
+    if let Some(r) = found { note_for(chat_id, r) }
 }
 
 /// A private session's money is gone, or a reply was cut short for it.
-pub fn note(r: Refusal) {
-    if let Ok(mut g) = REFUSAL.lock() { *g = Some(r) }
+pub fn note_for(chat_id: &str, r: Refusal) {
+    refusals().lock().unwrap().insert(chat_id.to_string(), r);
 }
 
-/// The refusal a run met, once; the screen that ends it opens (`App::out_of_credit`).
-pub fn take_refusal() -> Option<Refusal> {
-    REFUSAL.lock().ok().and_then(|mut g| g.take())
+/// The refusal chat `chat_id`'s run met, once; the screen that ends it opens (`App::out_of_credit_for`).
+pub fn take_refusal_for(chat_id: &str) -> Option<Refusal> {
+    refusals().lock().unwrap().remove(chat_id)
 }
 
-async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
+async fn post_chat(chat_id: &str, body: &Value, stop: &(dyn Fn() -> bool + Sync)) -> Result<reqwest::Response, String> {
     if !has_session() {
         let r = client().post(url("/anon/chat/completions")).json(body).send().await.map_err(|_| error_text(0, &Value::Null, ""))?;
         let status = r.status().as_u16();
@@ -868,9 +899,9 @@ async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
             return Ok(r);
         }
         let text = r.text().await.unwrap_or_default();
-        return Err(chat_error(status, &text));
+        return Err(chat_error(chat_id, status, &text));
     }
-    if let Some(r) = post_private(&body.to_string(), &[]).await {
+    if let Some(r) = post_private(chat_id, &body.to_string(), &[], stop).await {
         return r;
     }
     let mut tries = 0;
@@ -887,7 +918,7 @@ async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
             return Ok(r);
         }
         let text = r.text().await.unwrap_or_default();
-        let m = chat_error(status, &text);
+        let m = chat_error(chat_id, status, &text);
         if status == 401 {
             expire();
             return Err(m);
@@ -906,16 +937,16 @@ async fn post_chat(body: &Value) -> Result<reqwest::Response, String> {
 /// held) to a prompt that fills its context.
 const TOP_UPS: u32 = 6;
 
-/// A chat request (JSON `body`, plus `headers`) on this chat's private session (private.rs): its
-/// secret, no cookie, no CSRF. Tops the session up when it runs out (an encrypted request is sent
+/// A chat request (JSON `body`, plus `headers`) on chat `chat_id`'s private session (private.rs):
+/// its secret, no cookie, no CSRF. Tops the session up when it runs out (an encrypted request is sent
 /// again as it was: nothing reached the enclave). `None`: private sessions are off; use the cookie.
-async fn post_private(body: &str, headers: &[(&str, String)]) -> Option<Result<reqwest::Response, String>> {
+async fn post_private(chat_id: &str, body: &str, headers: &[(&str, String)], stop: &(dyn Fn() -> bool + Sync)) -> Option<Result<reqwest::Response, String>> {
     let mut passes = 0;
     let mut none: Vec<String> = Vec::new();
     let mut attempt = 0;
     let mut rest = false; // nothing more to add: spend what the session has
     while attempt <= TOP_UPS {
-        let secret = match crate::private::secret().await {
+        let secret = match crate::private::secret_for_until((!chat_id.is_empty()).then_some(chat_id), stop).await {
             Ok(s) => s?,
             Err(e) => return Some(Err(e)),
         };
@@ -939,13 +970,13 @@ async fn post_private(body: &str, headers: &[(&str, String)]) -> Option<Result<r
         // can take more than one). With none to show, the same once more: the server may
         // serve it another way (the guest model past its free tokens is charged).
         if status == 403 && passes < 8 && let Some(label) = header(&r, PASS_REQUIRED) {
-            if crate::private::needs_pass(&secret, &label).await {
+            if crate::private::needs_pass_until(&secret, &label, stop).await {
                 passes += 1;
                 continue;
             }
             // Stopped while it waited for the wallet: nothing more is sent.
-            if crate::private::stopped() {
-                return Some(Err(crate::private::STOPPED_ERROR.into()));
+            if stop() {
+                return Some(Err("Stopped before it was sent.".into()));
             }
             if !none.contains(&label) {
                 none.push(label);
@@ -955,17 +986,17 @@ async fn post_private(body: &str, headers: &[(&str, String)]) -> Option<Result<r
         match status {
             402 if rest => break,
             402 if attempt < TOP_UPS => {
-                rest = !crate::private::ran_out(&secret, attempt).await;
-                if rest && crate::private::stopped() {
-                    return Some(Err(crate::private::STOPPED_ERROR.into()));
+                rest = !crate::private::ran_out_until(&secret, attempt, stop).await;
+                if rest && stop() {
+                    return Some(Err("Stopped before it was sent.".into()));
                 }
             }
             401 if attempt < TOP_UPS => crate::private::expired(&secret).await,
-            _ => return Some(Err(chat_error(status, &r.text().await.unwrap_or_default()))),
+            _ => return Some(Err(chat_error(chat_id, status, &r.text().await.unwrap_or_default()))),
         }
         attempt += 1;
     }
-    note(Refusal::TopUp);
+    note_for(chat_id, Refusal::TopUp);
     Some(Err(crate::private::refused().await))
 }
 
@@ -979,13 +1010,17 @@ fn spend_rest(r: reqwest::RequestBuilder, rest: bool) -> reqwest::RequestBuilder
 /// session (Code Mode's tools).
 pub async fn web_post(path: &str, body: &Value, timeout: u64) -> Result<Value, String> { web_post_on(path, body, timeout, None).await }
 
-/// `web_post`, on chat `chat`'s private session (default: the chat whose requests are being made).
+/// `web_post`, on chat `chat`'s private session, stopping refill waits when `stop()` turns true.
 pub async fn web_post_on(path: &str, body: &Value, timeout: u64, chat: Option<&str>) -> Result<Value, String> {
+    web_post_on_until(path, body, timeout, chat, &|| false).await
+}
+
+pub async fn web_post_on_until(path: &str, body: &Value, timeout: u64, chat: Option<&str>, stop: &(dyn Fn() -> bool + Sync)) -> Result<Value, String> {
     // On a private session: the reply's own session for /web/replies/<id>, else this chat's.
     let reply = path.strip_prefix("/web/replies/").and_then(|r| r.split('/').next());
     let private = match reply {
         Some(id) => crate::private::reply_secret(id).await,
-        None => crate::private::secret_for(chat).await,
+        None => crate::private::secret_for_until(chat, stop).await,
     }
     .map_err(|e| format!("402\u{1}{e}"))?;
     if let Some(mut secret) = private {
@@ -1005,7 +1040,7 @@ pub async fn web_post_on(path: &str, body: &Value, timeout: u64, chat: Option<&s
             }
             // A pass the request needs (see `post_private`): shown, then the same again.
             if status == 403 && reply.is_none() && passes < 8 && let Some(label) = wanted {
-                if crate::private::needs_pass(&secret, &label).await {
+                if crate::private::needs_pass_until(&secret, &label, stop).await {
                     passes += 1;
                     continue;
                 }
@@ -1016,14 +1051,14 @@ pub async fn web_post_on(path: &str, body: &Value, timeout: u64, chat: Option<&s
             }
             match status {
                 402 if reply.is_none() && attempt < TOP_UPS => {
-                    if !crate::private::ran_out(&secret, attempt).await && crate::private::stopped() {
-                        return Err(format!("402\u{1}{}", crate::private::STOPPED_ERROR));
+                    if !crate::private::ran_out_until(&secret, attempt, stop).await && stop() {
+                        return Err("402\u{1}Stopped before it was sent.".into());
                     }
                 }
                 401 if reply.is_none() && attempt < TOP_UPS => crate::private::expired(&secret).await,
                 _ => return Err(format!("{status}\u{1}{}", error_text(status, &v, &text))),
             }
-            match crate::private::secret_for(chat).await {
+            match crate::private::secret_for_until(chat, stop).await {
                 Ok(Some(s)) => secret = s,
                 Ok(None) => break,
                 Err(e) => return Err(format!("402\u{1}{e}")),
@@ -1102,7 +1137,7 @@ pub async fn title_post(chat_id: &str, body: &Value) -> Result<Value, String> {
                     return Ok(v);
                 }
                 if status == 403 && passes < 4 && let Some(label) = wanted {
-                    if crate::private::needs_pass(&secret, &label).await {
+                    if crate::private::needs_pass_until(&secret, &label, &|| false).await {
                         passes += 1;
                         continue;
                     }
@@ -1119,13 +1154,13 @@ pub async fn title_post(chat_id: &str, body: &Value) -> Result<Value, String> {
 }
 
 /// End-to-end encrypted background title completion (`background: false`, decrypted in memory).
-pub async fn title_encrypted(body: &Value) -> Result<String, String> {
+pub async fn title_encrypted(chat_id: &str, body: &Value) -> Result<String, String> {
     consent()?;
     let model = body["model"].as_str().unwrap_or_default().to_string();
     let nonce = obscurify_tee_verify::new_nonce();
     let route = [("X-Obscurify-TEE-Route", E2EE_ROUTE.to_string())];
     let path = format!("/web/tee/attestation?model={}&nonce={nonce}", crate::tee::urlencoding(&model));
-    let (200, attestation) = web_get(&path, &route, 60).await.map_err(|_| OFFLINE.to_string())? else {
+    let (200, attestation) = tee_get(&path, &route, 60, chat_id).await.map_err(|_| OFFLINE.to_string())? else {
         return Err("attestation failed".into());
     };
     let attested = verify_att(&attestation, &nonce).await.map_err(|_| "attestation failed".to_string())?;
@@ -1148,8 +1183,8 @@ pub async fn title_encrypted(body: &Value) -> Result<String, String> {
         (obscurify_tee_verify::e2ee::HEADER_MODEL_KEY, key),
         (obscurify_tee_verify::e2ee::HEADER_SIGNING_ALGO, obscurify_tee_verify::e2ee::SIGNING_ALGO.to_string()),
     ];
-    let r = post_raw_chat(sealed.body, &headers).await?;
-    let mut stream = ReplyStream::new(r);
+    let r = post_raw_chat(chat_id, sealed.body, &headers, &|| false).await?;
+    let mut stream = ReplyStream::new_for(r, chat_id);
     stream.session = Some(session);
     let mut text = String::new();
     while let Some(chunk) = stream.next(&|| false).await {

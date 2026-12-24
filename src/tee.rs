@@ -11,7 +11,7 @@
 //! On a private session the attestation, the request and the receipt all go on the chat's own
 //! session (`api::tee_get`), never with the account's cookie.
 
-use crate::{App, api, bg, chat, store};
+use crate::{App, api, bg, chat};
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,28 +135,25 @@ pub fn fill(steps: &mut [Step]) -> bool {
     changed
 }
 
-/// Puts finished checks on their messages: the open chat (and the answer still being written), or
-/// the chat's file if another one is open now.
+/// Puts finished checks on their messages: that chat's live run, the open chat, a temp chat in
+/// memory, or the chat's file on disk.
 pub fn apply(mut app: App, chat_id: &str) {
-    if let Some(live) = app.live.write().as_mut() {
-        fill(&mut live.tee);
+    let mut live_changed = false;
+    if let Some(run) = app.runs.write().get_mut(chat_id) {
+        live_changed = fill(&mut run.msg.tee);
     }
-    if app.conv.peek().id == chat_id {
-        let mut changed = false;
-        for m in app.conv.write().messages.iter_mut() {
+    let _ = live_changed;
+    let mut changed = false;
+    let Some(updated) = chat::mutate_conv(app, chat_id, |c| {
+        for m in c.messages.iter_mut() {
             changed |= fill(&mut m.tee);
         }
-        if changed { chat::save_chat(app) }
+    }) else {
         return;
+    };
+    if changed && !updated.temp && app.conv.peek().id == chat_id {
+        chat::save_chat(app);
     }
-    let name = format!("chat-{chat_id}.json");
-    let mut c: chat::Conv = store::load(&name);
-    if c.id.is_empty() { return }
-    let mut changed = false;
-    for m in c.messages.iter_mut() {
-        changed |= fill(&mut m.tee);
-    }
-    if changed { store::save(&name, &c) }
 }
 
 /// The model to use when Encrypted is switched on and the current one takes no encrypted requests.

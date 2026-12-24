@@ -1,0 +1,1 @@
+Run multiple chats at once in the background: switching chats or starting a new one no longer stops an answer in progress.
