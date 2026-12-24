@@ -478,6 +478,9 @@ pub(crate) fn warm_search_async(app: App) {
         if let Some(bytes) = pruned {
             let _ = tokio::task::spawn_blocking(move || store::save_bytes(VECTORS_FILE, &bytes)).await;
         }
+        if store::load_bytes(MODEL_FILE).is_some() {
+            bg(async { let _ = load_embedder().await; });
+        }
         if !app.find.peek().trim().is_empty() && !crate::away() {
             let mut app = app;
             let next = *app.find_rev.peek() + 1;
@@ -1847,13 +1850,6 @@ fn per_million(m: &Model) -> String {
     if m.tools { price } else { format!("{price} · no tools") }
 }
 
-/// How privately a model runs, as the server tags it: green badges, as on the web.
-fn privacy_badges(m: &Model) -> Vec<&'static str> {
-    [("Zero retention", "ZDR"), ("TEE", "TEE")].into_iter()
-        .filter(|(tag, _)| m.categories.iter().any(|c| c == tag))
-        .map(|(_, label)| label).collect()
-}
-
 /// Who makes a model: "Anthropic" from "Anthropic: Claude Opus 5".
 pub(crate) fn provider_of(name: &str, id: &str) -> String {
     name.split_once(": ").map_or_else(|| id.split('/').next().unwrap_or("").to_string(), |(p, _)| p.to_string())
@@ -2915,6 +2911,38 @@ fn lock_sentence(name: &str, needs: &str) -> String {
     }
 }
 
+static MODELS_CHECKED_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn note_models_checked() {
+    MODELS_CHECKED_AT.store(store::now(), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Precomputes category, privacy, access, and price labels once per catalog update so opening the
+/// model picker never runs glob patterns or formatting across hundreds of rows.
+pub(crate) fn refresh_model_flags(models: &mut [Model], frontier: &[String], uncensored: &[String]) {
+    for m in models.iter_mut() {
+        m.is_cheap = m.free || (m.request == 0.0 && m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5);
+        m.is_reasoning = REASONING.iter().any(|p| glob(&m.id, p));
+        m.is_frontier = frontier.iter().any(|p| glob(&m.id, p));
+        m.is_uncensored = uncensored.iter().any(|p| glob(&m.id, p));
+        m.zdr = m.categories.iter().any(|c| c == "Zero retention");
+        m.tee = m.categories.iter().any(|c| c == "TEE");
+        m.price_label = per_million(m);
+    }
+}
+
+/// The plan a model needs that the account doesn't have (O(1) using precomputed model flags).
+fn needs_plan_for(m: &Model, access: Option<Access>) -> Option<&'static str> {
+    let a = access?;
+    if !a.uncensored && m.is_uncensored {
+        Some("Pro")
+    } else if !a.frontier && m.is_frontier {
+        Some("Casual or Pro")
+    } else {
+        None
+    }
+}
+
 /// The plan a model needs that the account doesn't have (uncensored models need Pro, frontier
 /// models Casual or Pro, as the server enforces). Nothing is locked until the plan is known.
 fn needs_plan(id: &str, access: Option<Access>, frontier: &[String], uncensored: &[String]) -> Option<&'static str> {
@@ -2931,9 +2959,12 @@ fn needs_plan(id: &str, access: Option<Access>, frontier: &[String], uncensored:
 #[component]
 fn Models() -> Element {
     let mut app = use_context::<App>();
-    // Which models can answer right now, checked off the UI thread when opening the picker.
+    // Which models can answer right now, checked off the UI thread when opening the picker (skipped if checked recently at startup).
     use_future(move || async move {
         let mut app = app;
+        if store::now() - MODELS_CHECKED_AT.load(std::sync::atomic::Ordering::SeqCst) < 30_000 {
+            return;
+        }
         let Ok(Ok(down)) = tokio::spawn(async {
             let v = api::public("GET", "/models", None).await?;
             let down: std::collections::HashSet<String> = v["data"]
@@ -2949,6 +2980,7 @@ fn Models() -> Element {
         else {
             return;
         };
+        note_models_checked();
         if app.models.peek().iter().any(|m| m.available == down.contains(m.id.as_str())) {
             for m in app.models.write().iter_mut() { m.available = !down.contains(m.id.as_str()) }
         }
@@ -2967,22 +2999,19 @@ fn Models() -> Element {
     let favs = &settings.favorites;
     let fav_set: std::collections::HashSet<&str> = favs.iter().map(|s| s.as_str()).collect();
     let encrypted = settings.encrypted && api::has_session();
-    let frontier = app.frontier.read();
-    let uncensored = app.uncensored.read();
     let access = *app.access.read();
     let models = app.models.read();
     let query = q.read().trim().to_lowercase();
     let search_words = query.split_whitespace();
     let c = *cat.read();
-    let in_cat = |m: &Model, k: &str, fset: &std::collections::HashSet<&str>, fr: &[String], un: &[String]| {
-        let free = m.free;
+    let in_cat = |m: &Model, k: &str, fset: &std::collections::HashSet<&str>| {
         match k {
             "Favorites" => fset.contains(m.id.as_str()),
-            "Free" => free,
-            "Cheap" => free || (m.request == 0.0 && m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
-            "Reasoning" => REASONING.iter().any(|p| glob(&m.id, p)),
-            "Uncensored" => un.iter().any(|p| glob(&m.id, p)),
-            "Frontier" => fr.iter().any(|p| glob(&m.id, p)),
+            "Free" => m.free,
+            "Cheap" => m.is_cheap,
+            "Reasoning" => m.is_reasoning,
+            "Uncensored" => m.is_uncensored,
+            "Frontier" => m.is_frontier,
             "All" => true,
             _ => m.categories.iter().any(|c| c == k),
         }
@@ -2993,37 +3022,34 @@ fn Models() -> Element {
         let s = app.settings.read();
         let enc = s.encrypted && api::has_session();
         let fset: std::collections::HashSet<&str> = s.favorites.iter().map(|f| f.as_str()).collect();
-        let fr = app.frontier.read();
-        let un = app.uncensored.read();
         let acc = *app.access.read();
         let ms_all = app.models.read();
         let mut out: Vec<(&'static str, bool)> = CATEGORIES.iter().filter(|&&k| !PLAY || !matches!(k, "Uncensored" | "Roleplay")).filter_map(|&k| {
-            let free_or = |m: &Model, k: &str| {
-                let free = m.free;
+            let match_k = |m: &Model| {
                 match k {
                     "Favorites" => fset.contains(m.id.as_str()),
-                    "Free" => free,
-                    "Cheap" => free || (m.request == 0.0 && m.prompt <= 0.000_000_25 && m.completion <= 0.000_000_5),
-                    "Reasoning" => REASONING.iter().any(|p| glob(&m.id, p)),
-                    "Uncensored" => un.iter().any(|p| glob(&m.id, p)),
-                    "Frontier" => fr.iter().any(|p| glob(&m.id, p)),
+                    "Free" => m.free,
+                    "Cheap" => m.is_cheap,
+                    "Reasoning" => m.is_reasoning,
+                    "Uncensored" => m.is_uncensored,
+                    "Frontier" => m.is_frontier,
                     "All" => true,
                     _ => m.categories.iter().any(|c| c == k),
                 }
             };
-            let mut ms = ms_all.iter().filter(|m| (!enc || m.e2ee) && free_or(m, k)).peekable();
+            let mut ms = ms_all.iter().filter(|m| (!enc || m.e2ee) && match_k(m)).peekable();
             if ms.peek().is_none() { return (k == "Favorites" || k == "All").then_some((k, false)) }
-            Some((k, ms.all(|m| needs_plan(&m.id, acc, &fr, &un).is_some())))
+            Some((k, ms.all(|m| needs_plan_for(m, acc).is_some())))
         }).collect();
         out.sort_by_key(|&(_, locked)| locked);
         out
     });
     let chips = chips_memo();
-    let needs = |id: &str| needs_plan(id, access, &frontier, &uncensored);
+    let needs = |m: &Model| needs_plan_for(m, access);
     // A search looks through every model, whatever category is picked.
     let shown: Vec<&Model> = models.iter()
         .filter(|m| !encrypted || m.e2ee)
-        .filter(|m| !query.is_empty() || in_cat(m, c, &fav_set, &frontier, &uncensored))
+        .filter(|m| !query.is_empty() || in_cat(m, c, &fav_set))
         .filter(|m| {
             if query.is_empty() {
                 return true;
@@ -3047,15 +3073,15 @@ fn Models() -> Element {
     let (usable, locked): (Vec<Model>, Vec<Model>) = shown.into_iter()
         .filter(|m| chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p))
         .cloned()
-        .partition(|m| needs(&m.id).is_none());
-    let locked: Vec<(Model, &'static str)> = locked.into_iter().map(|m| { let n = needs(&m.id).unwrap_or(""); (m, n) }).collect();
+        .partition(|m| needs(m).is_none());
+    let locked: Vec<(Model, &'static str)> = locked.into_iter().map(|m| { let n = needs(&m).unwrap_or(""); (m, n) }).collect();
     // Favorites are one list in their own order, dragged by the handle: the ones the plan doesn't
     // include and the ones no longer offered stay in their places, so the order shown is the order
     // new chats follow. (The Play build never names a model it doesn't offer.)
     let ordering = c == "Favorites" && query.is_empty();
     let listed: Vec<(Model, Option<&'static str>, bool)> = if !ordering { vec![] } else {
         favs.iter().filter_map(|f| match models.iter().find(|m| &m.id == f) {
-            Some(m) => ((!encrypted || m.e2ee) && chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p)).then(|| (m.clone(), needs(f), false)),
+            Some(m) => ((!encrypted || m.e2ee) && chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p)).then(|| (m.clone(), needs(m), false)),
             None => (!PLAY && !encrypted && chosen.is_none() && !models.is_empty())
                 .then(|| (Model { id: f.clone(), name: f.clone(), ..Default::default() }, None, true)),
         }).collect()
@@ -3120,8 +3146,9 @@ fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[
                     app.overlay.set(Overlay::None);
                 } },
                 div { "{m.name}" if !gone && !m.available { " (Unavailable)" } if new_chats { span { class: "new-chats", "New chats" } } }
-                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else { {per_million(&m)} }
-                    for b in privacy_badges(&m) { span { class: "badge", "{b}" } }
+                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} }
+                    if m.zdr { span { class: "badge", "ZDR" } }
+                    if m.tee { span { class: "badge", "TEE" } }
                 }
             }
             button { class: "bare star", style: if fav { "color: var(--g)" } else { "" },

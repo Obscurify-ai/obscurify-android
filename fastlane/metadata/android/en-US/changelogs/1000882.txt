@@ -1,0 +1,1 @@
+Load the full app once at startup so the model picker, chats menu, search, and account screens open right away on first tap.

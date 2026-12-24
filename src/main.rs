@@ -297,14 +297,20 @@ window.obsJump = (idx, find) => {
   setTimeout(step, 30);
 };
 let mathAsked = false;
+let syncRaf = 0;
 const syncDom = () => {
   wireMsgs();
   syncCipherTail();
-  if (!document.querySelector('span.math-tex:not([data-typeset])')) return;
+  const root = document.getElementById('msgs') || document;
+  if (!root.querySelector('span.math-tex:not([data-typeset])')) return;
   if (window.katex) obsTypeset();
   else if (!mathAsked) { mathAsked = true; dioxus.send({katex: true}); }
 };
-new MutationObserver(syncDom).observe(document.body, {childList: true, subtree: true});
+const scheduleSyncDom = () => {
+  if (syncRaf) return;
+  syncRaf = requestAnimationFrame(() => { syncRaf = 0; syncDom(); });
+};
+new MutationObserver(scheduleSyncDom).observe(document.body, {childList: true, subtree: true});
 syncDom();
 await new Promise(() => {});
 "#;
@@ -312,8 +318,6 @@ await new Promise(() => {});
 fn js(code: &str) { document::eval(code); }
 /// Work that must finish even if the screen that started it goes away (Dioxus' `spawn` would cancel it).
 fn bg(f: impl std::future::Future<Output = ()> + 'static) { dioxus::core::spawn_forever(f); }
-/// Sets a screen's signal from a task that may outlive the screen: nothing when it's gone.
-fn put<T: 'static>(mut s: Signal<T>, v: T) { if let Ok(mut w) = s.try_write() { *w = v } }
 // Native, not a WebView timer: those stall when the app is in the background.
 async fn sleep(ms: u32) { tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await }
 pub(crate) fn open_url(url: &str) {
@@ -398,7 +402,30 @@ impl Default for Settings {
 }
 
 #[derive(Clone, PartialEq, Default)]
-struct Model { id: String, name: String, prompt: f64, completion: f64, request: f64, free: bool, tools: bool, context: u64, categories: Vec<String>, e2ee: bool, created: i64, images: bool, available: bool, search_lower: String, provider_name: String }
+struct Model {
+    id: String,
+    name: String,
+    prompt: f64,
+    completion: f64,
+    request: f64,
+    free: bool,
+    tools: bool,
+    context: u64,
+    categories: Vec<String>,
+    e2ee: bool,
+    created: i64,
+    images: bool,
+    available: bool,
+    search_lower: String,
+    provider_name: String,
+    is_cheap: bool,
+    is_reasoning: bool,
+    is_frontier: bool,
+    is_uncensored: bool,
+    zdr: bool,
+    tee: bool,
+    price_label: String,
+}
 
 /// What the account's plan lets it chat with, from `/account_tier`.
 #[derive(Clone, Copy, PartialEq)]
@@ -448,6 +475,13 @@ struct App {
     low_dismissed: Signal<bool>,
     /// `/account_tier`, as last read (usage bars in the menu).
     plan: Signal<Value>,
+    /// Preloaded Account screen data so opening Account renders immediately with no Loading flash.
+    available_tiers: Signal<Value>,
+    referral: Signal<Value>,
+    wallet_spending: Signal<Value>,
+    auto_refill: Signal<Value>,
+    api_keys: Signal<(bool, Vec<Value>)>,
+    tx_summary_day: Signal<Option<Result<Value, String>>>,
     toast: Signal<Option<String>>,
     visible: Signal<bool>,
     /// Code Mode settings from the server (`GET /code_mode`).
@@ -600,11 +634,47 @@ impl App {
             }
         })
     }
+    /// Preloads Account screen state once at startup/sign-in (or when opening Account), never after
+    /// a private chat reply.
+    fn preload_account(self) {
+        if !api::has_session() { return }
+        bg(async move {
+            let mut app = self;
+            if !PLAY {
+                let (tiers, referral) = tokio::join!(
+                    api::get("/available_tiers"),
+                    api::get("/referral_info"),
+                );
+                if let Ok(v) = tiers { app.available_tiers.set(v); }
+                if let Ok(v) = referral { app.referral.set(v); }
+            }
+        });
+        bg(async move {
+            let mut app = self;
+            let tz = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()).replace('+', "%2B");
+            let summary_url = format!("/transactions/summary?all=true&period=day&tz={tz}&limit=31&offset=0");
+            let (refill, keys, spending, summary) = tokio::join!(
+                api::get("/auto_refill_status"),
+                api::get("/web/api_keys"),
+                private::spending(),
+                api::get(&summary_url),
+            );
+            if let Ok(v) = refill { app.auto_refill.set(v); }
+            if let Ok(v) = keys {
+                let limits = v["key_limits"].as_bool().unwrap_or(false);
+                let all = v["api_keys"].as_array().cloned().unwrap_or_default();
+                app.api_keys.set((limits, all));
+            }
+            app.wallet_spending.set(spending);
+            app.tx_summary_day.set(Some(summary));
+        });
+    }
     fn signed_in(mut self) {
         self.screen.set(Screen::Chat);
         bg(sync::tick(self)); // the account's chats, without waiting for the next round (30 s)
         self.refresh_balance();
         self.refresh_top_ups();
+        self.preload_account();
     }
     fn sign_out(mut self) {
         chat::stop_all(self);
@@ -624,6 +694,12 @@ impl App {
         self.low_balance.set(None);
         self.low_dismissed.set(false);
         self.plan.set(Value::Null);
+        self.available_tiers.set(Value::Null);
+        self.referral.set(Value::Null);
+        self.wallet_spending.set(Value::Null);
+        self.auto_refill.set(Value::Null);
+        self.api_keys.set((false, vec![]));
+        self.tx_summary_day.set(None);
         self.access.set(None);
         self.plan_defaults.set(vec![]);
         chat::PLAN_DEFAULT_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -785,6 +861,12 @@ fn Root() -> Element {
             low_balance: Signal::new(None),
             low_dismissed: Signal::new(false),
             plan: Signal::new(Value::Null),
+            available_tiers: Signal::new(Value::Null),
+            referral: Signal::new(Value::Null),
+            wallet_spending: Signal::new(Value::Null),
+            auto_refill: Signal::new(Value::Null),
+            api_keys: Signal::new((false, vec![])),
+            tx_summary_day: Signal::new(None),
             toast: Signal::new(None),
             visible: Signal::new(true),
             code: Signal::new(code::Config::default()),
@@ -797,16 +879,27 @@ fn Root() -> Element {
     use_hook(move || {
         if tor::wanted() { chat::watch_tor(app) }
         if IOS { let _ = web_upgrade_allowed(); }
+        chat::warm_search_async(app);
     });
     use_future(move || async move {
         let mut app = app;
         if *app.screen.peek() == Screen::Chat {
             app.refresh_balance();
-            app.refresh_top_ups()
-        } else {
-            code::load(app).await
+            app.refresh_top_ups();
+            app.preload_account();
         }
-        if let Ok(v) = api::public("GET", "/models", None).await {
+        let list = |v: &Value, k: &str| v[k].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect::<Vec<_>>();
+        let (models_res, frontier_res, uncensored_res, ()) = tokio::join!(
+            api::public("GET", "/models", None),
+            api::public("GET", "/frontier_models", None),
+            api::public("GET", "/uncensored_models", None),
+            code::load(app),
+        );
+        let frontier = frontier_res.ok().map(|v| list(&v, "frontier_models")).unwrap_or_default();
+        let uncensored = uncensored_res.ok().map(|v| list(&v, "uncensored_models")).unwrap_or_default();
+        if !frontier.is_empty() { app.frontier.set(frontier.clone()); }
+        if !uncensored.is_empty() { app.uncensored.set(uncensored.clone()); }
+        if let Ok(v) = models_res {
             // Decision models answer typed questions through the API; they can't chat.
             let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
                 let id: String = m["id"].as_str().unwrap_or("").into();
@@ -837,24 +930,20 @@ fn Root() -> Element {
                     created: m["created"].as_i64().unwrap_or(0),
                     search_lower,
                     provider_name,
+                    ..Default::default()
                 }
             }).collect();
             models.sort_by_key(|m| (std::cmp::Reverse(m.created), m.name.to_lowercase()));
-            models.retain(|m| chat::offered(m, &[]));
+            models.retain(|m| chat::offered(m, &uncensored));
+            chat::refresh_model_flags(&mut models, &frontier, &uncensored);
+            chat::note_models_checked();
             app.models.set(models);
             chat::open_on_plan_default(app);
         }
         // An answer the app was writing when it closed: the server finished it; show it.
         if *app.screen.peek() == Screen::Chat {
-            code::load(app).await;
             chat::finish_pending(app);
-        }
-        let list = |v: &Value, k: &str| v[k].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect::<Vec<_>>();
-        if let Ok(v) = api::public("GET", "/frontier_models", None).await { app.frontier.set(list(&v, "frontier_models")) }
-        if let Ok(v) = api::public("GET", "/uncensored_models", None).await {
-            let uncensored = list(&v, "uncensored_models");
-            if PLAY { app.models.write().retain(|m| chat::offered(m, &uncensored)) }
-            app.uncensored.set(uncensored)
+            code::prewarm(app);
         }
     });
 
@@ -906,6 +995,7 @@ fn Root() -> Element {
     use_future(move || async move {
         let mut app = app;
         let mut e = document::eval(&format!("{BRIDGE_IOS}{BRIDGE}"));
+        load_katex();
         while let Ok(v) = e.recv::<Value>().await {
             if let Some(s) = v["sandbox"].as_str() {
                 code::on_sandbox(s)
@@ -1358,9 +1448,11 @@ pub fn local_time(iso: &str) -> String {
 #[component]
 pub fn UsageBars() -> Element {
     let app = use_context::<App>();
-    // As of now, whenever the menu opens (a chat still being answered has spent some already).
+    // Only refresh when plan is missing or a reply is actively running.
     use_hook(|| bg(async move {
-        if app.plan.peek()["usage_week"].is_object() && let Ok(v) = api::get("/account_tier").await {
+        let need = app.plan.peek().is_null()
+            || (app.plan.peek()["usage_week"].is_object() && !app.runs.peek().is_empty());
+        if need && let Ok(v) = api::get("/account_tier").await {
             let mut plan = app.plan;
             plan.set(v);
         }
@@ -1393,24 +1485,26 @@ pub fn UsageBars() -> Element {
 #[component]
 fn NamedKeys() -> Element {
     let app = use_context::<App>();
-    let mut keys = use_signal(Vec::<Value>::new);
     let mut name = use_signal(String::new);
     let mut made = use_signal(|| None::<(String, String)>);
     let mut revoking = use_signal(|| None::<String>);
-    let mut limits = use_signal(|| false);
     let mut limiting = use_signal(|| None::<(String, String)>);
     let mut busy = use_signal(|| false);
-    let mut held = use_signal(|| 0.0);
     let load = move || bg(async move {
         if let Ok(v) = api::get("/web/api_keys").await {
-            limits.set(v["key_limits"].as_bool().unwrap_or(false));
+            let limits = v["key_limits"].as_bool().unwrap_or(false);
             let all = v["api_keys"].as_array().cloned().unwrap_or_default();
             // This phone's wallet takes its money with the Default key; what it holds isn't used yet.
-            held.set(held_in(&private::spending().await));
-            keys.set(all);
+            let spending = private::spending().await;
+            let mut api_keys = app.api_keys;
+            api_keys.set((limits, all));
+            let mut wallet_spending = app.wallet_spending;
+            wallet_spending.set(spending);
         }
     });
     use_hook(load);
+    let limits = app.api_keys.read().0;
+    let held = held_in(&app.wallet_spending.read());
     let mut create = move || {
         let n = name.peek().trim().to_string();
         if n.is_empty() || *busy.peek() { return }
@@ -1450,13 +1544,13 @@ fn NamedKeys() -> Element {
         })
     };
     // The Default key first, as the server lists it: this phone's wallet holds some of its "used".
-    let list: Vec<(String, String, String, String, bool)> = keys.read().iter().map(|k| {
+    let list: Vec<(String, String, String, String, bool)> = app.api_keys.read().1.iter().map(|k| {
         let default = k["kind"] == "default";
         (
             k["id"].as_str().unwrap_or_default().to_string(),
             k["name"].as_str().unwrap_or_default().to_string(),
             k["masked_key"].as_str().unwrap_or_default().to_string(),
-            key_facts(k, if default { *held.read() } else { 0.0 }),
+            key_facts(k, if default { held } else { 0.0 }),
             default,
         )
     }).collect();
@@ -1480,7 +1574,7 @@ fn NamedKeys() -> Element {
                             oninput: { let id = id.clone(); move |e| limiting.set(Some((id.clone(), e.value()))) } }
                         button { class: "go", id: "key-limit-save", onclick: move |_| set_limit(), "Save" }
                     }
-                } else if !default && (limits() || facts.contains(" limit this month")) {
+                } else if !default && (limits || facts.contains(" limit this month")) {
                     button { class: "bare key-limit", style: "padding-left: 0", onclick: { let id = id.clone(); move |_| limiting.set(Some((id.clone(), String::new()))) }, "Monthly limit…" }
                 }
                 if revoking.read().as_deref() == Some(id.as_str()) {
@@ -1566,13 +1660,13 @@ fn GuestAccount() -> Element {
 #[component]
 fn Account() -> Element {
     let app = use_context::<App>();
-    let tier = use_signal(|| Value::Null);
-    let tiers = use_signal(|| Value::Null);
-    let referral = use_signal(|| Value::Null);
+    let tier = app.plan;
+    let tiers = app.available_tiers;
+    let referral = app.referral;
     let mut tx_rev = use_signal(|| 0u32);
     // What this phone's wallet holds: counted as used by the server, not used yet.
-    let mine = use_signal(|| Value::Null);
-    let mut refill = use_signal(|| Value::Null);
+    let mine = app.wallet_spending;
+    let mut refill = app.auto_refill;
     let mut new_number = use_signal(|| None::<String>);
     let mut words_saved = use_signal(|| false);
     // From "Enable encrypted sync?": open with a new code to save and convert.
@@ -1591,19 +1685,10 @@ fn Account() -> Element {
 
     // Outlives the screen (the answers come after it may have closed): nothing is set on a
     // screen that's gone.
-    let load = move || {
+    let mut load = move || {
         app.refresh_balance();
-        bg(async move {
-            if let Ok(v) = api::get("/account_tier").await { put(tier, v) }
-            if !PLAY {
-                // With the account's key: the plans and prices are this account's.
-                if let Ok(v) = api::get("/available_tiers").await { put(tiers, v) }
-                if let Ok(v) = api::get("/referral_info").await { put(referral, v) }
-            }
-            put(mine, private::spending().await);
-            if let Ok(mut r) = tx_rev.try_write() { *r += 1 }
-            if let Ok(v) = api::get("/auto_refill_status").await { put(refill, v) }
-        });
+        app.preload_account();
+        if let Ok(mut r) = tx_rev.try_write() { *r += 1 }
     };
     use_hook(load);
 
@@ -1964,19 +2049,21 @@ fn Account() -> Element {
 fn History(rev: ReadSignal<u32>, mine: ReadSignal<Value>, tier: ReadSignal<Value>) -> Element {
     const PAGE: i64 = 50;
     const PERIODS: i64 = 31;
+    let app = use_context::<App>();
     let mut view = use_signal(|| "day");
     let mut offset = use_signal(|| 0i64);
     let mut period = use_signal(|| None::<Value>);
     let mut p_offset = use_signal(|| 0i64);
     let mut opened = use_signal(String::new); // the charge whose details show
     let data = use_resource(move || {
-        let (v, off, per, poff, _, mine, tier) = (view(), offset(), period(), p_offset(), rev(), mine(), tier());
+        let (v, off, per, poff, _) = (view(), offset(), period(), p_offset(), rev());
+        let (mine_val, tier_val) = (mine.peek().clone(), tier.peek().clone());
         async move {
             let q = |s: &str| s.replace('+', "%2B");
             // While the plan's included credit lasts, it paid for the newest money moved into the
             // wallet (credit goes first), so nothing comes off the account's charges.
-            let credit_left = tier["included_credit"].as_f64().unwrap_or(0.0) - tier["credit_used"].as_f64().unwrap_or(0.0);
-            let held = if credit_left < 0.005 { held_in(&mine) } else { 0.0 };
+            let credit_left = tier_val["included_credit"].as_f64().unwrap_or(0.0) - tier_val["credit_used"].as_f64().unwrap_or(0.0);
+            let held = if credit_left < 0.005 { held_in(&mine_val) } else { 0.0 };
             if per.is_some() || v == "all" {
                 let o = if per.is_some() { poff } else { off };
                 let mut url = format!("/transactions?all=true&limit={PAGE}&offset={o}");
@@ -1989,11 +2076,28 @@ fn History(rev: ReadSignal<u32>, mine: ReadSignal<Value>, tier: ReadSignal<Value
             } else {
                 let tz = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
                 let mut d = api::get(&format!("/transactions/summary?all=true&period={v}&tz={}&limit={PERIODS}&offset={off}", q(&tz))).await?;
+                if v == "day" && off == 0 {
+                    let mut cached = app.tx_summary_day;
+                    cached.set(Some(Ok(d.clone())));
+                }
                 if off == 0 { cut_periods(&mut d, held) }
                 Ok(d)
             }
         }
     });
+    let default_day = period().is_none() && view() == "day" && offset() == 0;
+    let fallback_day = if default_day {
+        let mine_val = mine.read();
+        let tier_val = tier.read();
+        let credit_left = tier_val["included_credit"].as_f64().unwrap_or(0.0) - tier_val["credit_used"].as_f64().unwrap_or(0.0);
+        let held = if credit_left < 0.005 { held_in(&mine_val) } else { 0.0 };
+        app.tx_summary_day.read().clone().map(|res| res.map(|mut d| {
+            if held > 0.0 { cut_periods(&mut d, held); }
+            d
+        }))
+    } else {
+        None
+    };
     let n = |v: &Value| -> f64 { v.as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0) };
     let label = move |ymd: &str| -> String {
         let Ok(d) = chrono::NaiveDate::parse_from_str(ymd, "%Y-%m-%d") else { return ymd.to_string() };
@@ -2019,7 +2123,7 @@ fn History(rev: ReadSignal<u32>, mine: ReadSignal<Value>, tier: ReadSignal<Value
         }
     };
     let unit = match view() { "week" => "week", "month" => "month", _ => "day" };
-    let result = data.read().clone();
+    let result = data.read().clone().or(fallback_day);
     rsx! {
         div { class: "section history",
             h2 { "Transactions" }

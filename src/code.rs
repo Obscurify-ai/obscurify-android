@@ -272,6 +272,7 @@ pub struct Run {
 /// Where MainActivity's sandbox messages go (`obsSandbox` in the bridge): the running `execute()`.
 static EVENTS: Mutex<Option<futures_channel::mpsc::UnboundedSender<Value>>> = Mutex::new(None);
 static READY: AtomicBool = AtomicBool::new(false);
+static PREWARM_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 /// Serializes only WebView `run_code` execution; model streaming and tools run concurrently.
 fn sandbox_lock() -> &'static tokio::sync::Mutex<()> {
     static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -281,6 +282,9 @@ fn sandbox_lock() -> &'static tokio::sync::Mutex<()> {
 /// A message from the sandbox (JSON text), from the bridge.
 pub fn on_sandbox(text: &str) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+    if v["type"] == "ready" {
+        READY.store(true, Ordering::SeqCst);
+    }
     #[cfg(target_os = "ios")]
     crate::ios::sandbox_heard(v["type"].as_str().unwrap_or("?"));
     if let Some(tx) = EVENTS.lock().unwrap().as_ref() {
@@ -310,6 +314,24 @@ async fn next(rx: &mut UnboundedReceiver<Value>, ms: u32) -> Option<Value> {
     }
 }
 
+/// Prewarms the locked Code Mode sandbox WebView once at startup when Code Mode is on and Tor is off.
+pub fn prewarm(app: App) {
+    if code_blocked() || READY.load(Ordering::SeqCst) {
+        return;
+    }
+    let cfg = app.code.peek().clone();
+    if !cfg.enabled || !code_on(&app) || cfg.base.is_empty() {
+        return;
+    }
+    let now = crate::store::now();
+    let prev = PREWARM_AT.load(Ordering::SeqCst);
+    if prev != 0 && now - prev < 15_000 {
+        return;
+    }
+    PREWARM_AT.store(now, Ordering::SeqCst);
+    start(&cfg.base);
+}
+
 /// Starts the sandbox if it isn't running and waits for it to be ready.
 async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, chat: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {
     if code_blocked() {
@@ -318,10 +340,21 @@ async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, chat: &
     if READY.load(Ordering::SeqCst) {
         return Ok(());
     }
-    start(base);
-    let mut asked = crate::store::now();
+    let now = crate::store::now();
+    let prev = PREWARM_AT.load(Ordering::SeqCst);
+    let mut asked = if prev == 0 || now - prev > 15_000 {
+        PREWARM_AT.store(now, Ordering::SeqCst);
+        start(base);
+        now
+    } else {
+        prev
+    };
     let mut restarts = 0u32;
     while !stop() {
+        if READY.load(Ordering::SeqCst) {
+            app.set_waiting(chat, false);
+            return Ok(());
+        }
         if let Some(v) = next(rx, 1000).await
             && v["type"] == "ready"
         {
