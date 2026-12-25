@@ -1896,26 +1896,26 @@ pub(crate) fn strip_host_label(name: &str, providers: &[String]) -> String {
             return before.trim_end().to_string();
         }
     }
-    if let Some(before_close) = rest.strip_suffix(')') {
-        if let Some((before, inner)) = before_close.rsplit_once(" (") {
-            if !inner.contains('(') && !inner.contains(')') {
-                let mut removed = false;
-                let mut remaining = Vec::new();
-                for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if hosts.iter().any(|h| host_matches_paren_item(item, h)) {
-                        removed = true;
-                    } else {
-                        remaining.push(item);
-                    }
-                }
-                if removed {
-                    return if remaining.is_empty() {
-                        before.trim_end().to_string()
-                    } else {
-                        format!("{} ({})", before.trim_end(), remaining.join(", "))
-                    };
-                }
+    if let Some(before_close) = rest.strip_suffix(')')
+        && let Some((before, inner)) = before_close.rsplit_once(" (")
+        && !inner.contains('(')
+        && !inner.contains(')')
+    {
+        let mut removed = false;
+        let mut remaining = Vec::new();
+        for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if hosts.iter().any(|h| host_matches_paren_item(item, h)) {
+                removed = true;
+            } else {
+                remaining.push(item);
             }
+        }
+        if removed {
+            return if remaining.is_empty() {
+                before.trim_end().to_string()
+            } else {
+                format!("{} ({})", before.trim_end(), remaining.join(", "))
+            };
         }
     }
     rest
