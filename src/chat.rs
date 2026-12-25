@@ -1333,6 +1333,7 @@ pub(crate) async fn stream_noting(chat_id: &str, body: &Value, msg: &mut Msg, st
     let mut refused = false;
     let mut suggest = None;
     let mut dirty = false;
+    let mut drawn = 0i64;
     'read: while let Some(chunk) = resp.next(stop).await {
         if stop() { finished = true; break }
         let chunk = match chunk { Ok(c) => c, Err(e) => { if !got_any { return Err(e) } break } };
@@ -1376,8 +1377,9 @@ pub(crate) async fn stream_noting(chat_id: &str, body: &Value, msg: &mut Msg, st
             }
             dirty = true;
         }
-        if dirty {
+        if dirty && (drawn == 0 || store::now() - drawn > 60) {
             dirty = false;
+            drawn = store::now();
             show(msg);
         }
     }
@@ -1553,7 +1555,7 @@ fn run_for(mut app: App, chat_id: String, model: String, follow: Option<String>)
                                 match msg.searches.iter_mut().find(|x| x.query == q) { Some(x) => *x = s, None => msg.searches.push(s) }
                             }
                         }
-                        if store::now() - drawn > 60 && !crate::backgrounded() {
+                        if (drawn == 0 || store::now() - drawn > 60) && !crate::backgrounded() {
                             drawn = store::now();
                             update_live(app, &chat_id, msg.clone());
                         }
@@ -1958,8 +1960,12 @@ pub const IMAGES_NOT_SUPPORTED: &str = "This model does not support images.";
 #[component]
 fn MessageList() -> Element {
     let app = use_context::<App>();
+    let is_streaming = use_memo(move || {
+        let id = app.conv.read().id.clone();
+        app.runs.read().contains_key(&id)
+    });
+    let streaming = is_streaming();
     let c = app.conv.read();
-    let streaming = app.runs.read().contains_key(&c.id);
     let n = c.messages.len();
     rsx! {
         if n == 0 && !streaming {
@@ -2081,9 +2087,16 @@ pub fn ChatView() -> Element {
     let mut has_text = use_signal(|| false);
     let conv_id = use_memo(move || app.conv.read().id.clone());
     let is_temp = use_memo(move || app.conv.read().temp);
-    let cid = conv_id();
-    let streaming = app.runs.read().contains_key(&cid);
-    let is_waiting = app.waiting.read().contains(&cid);
+    let is_streaming = use_memo(move || {
+        let id = conv_id();
+        app.runs.read().contains_key(&id)
+    });
+    let is_waiting_memo = use_memo(move || {
+        let id = conv_id();
+        app.waiting.read().contains(&id)
+    });
+    let streaming = is_streaming();
+    let is_waiting = is_waiting_memo();
     let model = app.settings.read().model.clone();
     // Code works in an encrypted chat (it runs on the phone); server-run tools don't
     // (api::ENCRYPTED_SERVER_TOOLS), unless they run in the sealed VM (code::sealed_on): else the
@@ -2654,7 +2667,10 @@ fn Drawer() -> Element {
     let q = app.find.read().clone();
     let recent = *app.find_recent.read();
     let all_convs = app.convs.read().clone();
-    let running_ids: std::collections::HashSet<String> = app.runs.read().keys().cloned().collect();
+    let running_ids_memo = use_memo(move || {
+        app.runs.read().keys().cloned().collect::<std::collections::HashSet<String>>()
+    });
+    let running_ids = running_ids_memo();
     let temp_rows: Vec<Meta> = {
         let mut items = Vec::new();
         let cur = app.conv.read();

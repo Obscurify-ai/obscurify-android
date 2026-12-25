@@ -4,6 +4,7 @@
 // Run:
 //   node e2e/desktop-first-click.mjs
 import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,17 +33,31 @@ const uncensored = Array.from({ length: 50 }, (_, i) => { const n = i * 2 + 2; r
 
 const hits = new Map();
 const record = (p) => hits.set(p, (hits.get(p) || 0) + 1);
+let sawGzipOnModels = false;
 
 const server = createServer((req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
   const path = url.pathname;
   record(path);
   const json = (obj, status = 200) => {
+    const body = Buffer.from(JSON.stringify(obj));
+    const ae = String(req.headers['accept-encoding'] || '');
+    if (path === '/models' && ae.includes('gzip')) {
+      sawGzipOnModels = true;
+      const gz = gzipSync(body);
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(gz);
+      return;
+    }
     res.writeHead(status, {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
     });
-    res.end(JSON.stringify(obj));
+    res.end(body);
   };
   if (path === '/health') return json({ ok: true });
   if (path === '/sandbox/runner.html') {
@@ -85,7 +100,7 @@ const server = createServer((req, res) => {
     has_more: false,
   });
   if (path === '/snapshot') {
-    return json({ hits: Object.fromEntries(hits) });
+    return json({ hits: Object.fromEntries(hits), sawGzipOnModels });
   }
   return json({ ok: true });
 });
@@ -226,6 +241,11 @@ async function run() {
     await until(() => $$('.drawer .item').length === 1 && $('.drawer .item').textContent.includes('Conversation 59'), 5000, 'search hit from warmed index');
     ok(true, 'drawer body search found Conversation 59 via prewarmed index');
 
+    const snapBeforeAccount = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+    ok(snapBeforeAccount.sawGzipOnModels === true, 'client requested gzip on /models and decoded compressed catalog');
+    ok((snapBeforeAccount.hits['/get_user_balance'] || 0) === 1, 'startup fetched /get_user_balance once (' + snapBeforeAccount.hits['/get_user_balance'] + ')');
+    ok((snapBeforeAccount.hits['/account_tier'] || 0) === 1, 'startup fetched /account_tier once (' + snapBeforeAccount.hits['/account_tier'] + ')');
+
     // Check Account shows preloaded state with zero Loading text.
     $('.drawer .foot .account').click();
     await until(() => $('.section h2')?.textContent === 'Notifications', 5000, 'account screen');
@@ -236,10 +256,15 @@ async function run() {
     ok(text.includes('$1.25'), 'Account shows preloaded daily transaction summary');
     ok(!/Loading…|Loading\\.\\.\\./.test(text), 'Account shows zero Loading text');
 
+    await sleep(300);
     const snap = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
     for (const ep of ['/models', '/frontier_models', '/uncensored_models', '/code_mode', '/get_user_balance', '/account_tier', '/web/api_keys', '/transactions/summary']) {
       ok((snap.hits[ep] || 0) >= 1, 'preloaded at startup: ' + ep + ' (' + (snap.hits[ep] || 0) + ')');
     }
+    const keysDelta = (snap.hits['/web/api_keys'] || 0) - (snapBeforeAccount.hits['/web/api_keys'] || 0);
+    const txDelta = (snap.hits['/transactions/summary'] || 0) - (snapBeforeAccount.hits['/transactions/summary'] || 0);
+    ok(keysDelta === 1, 'opening Account fetched /web/api_keys once, not twice (' + keysDelta + ')');
+    ok(txDelta === 1, 'opening Account fetched /transactions/summary once, not twice (' + txDelta + ')');
   } catch (e) {
     failures++;
     log('FAILED - ' + (e && e.message || e) + ' ' + (e && e.stack || ''));

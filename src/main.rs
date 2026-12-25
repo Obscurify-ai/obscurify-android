@@ -244,9 +244,14 @@ const wireMsgs = () => {
     el.dataset.pin = pin;
     if (pin) jump.hidden = true;
   }, {passive: true});
+  let scrollRaf = 0;
   new MutationObserver(() => {
-    if (el.dataset.pin == 1) { el.scrollTop = el.scrollHeight; jump.hidden = true; }
-    else if (document.body.dataset.working == 1 && el.scrollHeight - el.scrollTop - el.clientHeight > 80) { place(); jump.hidden = false; }
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (el.dataset.pin == 1) { el.scrollTop = el.scrollHeight; jump.hidden = true; }
+      else if (document.body.dataset.working == 1 && el.scrollHeight - el.scrollTop - el.clientHeight > 80) { place(); jump.hidden = false; }
+    });
   }).observe(el, {childList: true, subtree: true, characterData: true});
   el.scrollTop = el.scrollHeight;
 };
@@ -636,8 +641,11 @@ impl App {
     fn refresh_balance(mut self) {
         if !api::has_session() { return }
         bg(async move {
-            code::load(self).await;
-            let mut balance = api::get("/get_user_balance").await;
+            let ((), mut balance, tier_res) = tokio::join!(
+                code::load(self),
+                api::get("/get_user_balance"),
+                api::get("/account_tier"),
+            );
             // An account whose API keys are in use gets this phone's wallet money back first,
             // when its balance is under $1 (private::give_back_if_needed).
             if let Ok(v) = &balance && private::give_back_if_needed(v).await {
@@ -664,7 +672,7 @@ impl App {
                     self.low_dismissed.set(false);
                 }
             }
-            if let Ok(v) = api::get("/account_tier").await {
+            if let Ok(v) = tier_res {
                 sync::note_plan(&v);
                 self.plan.set(v.clone());
                 let tier = v["tier"].as_str().unwrap_or("");
@@ -679,8 +687,9 @@ impl App {
         })
     }
     /// Preloads Account screen state once at startup/sign-in (or when opening Account), never after
-    /// a private chat reply.
-    fn preload_account(self) {
+    /// a private chat reply. Pass `include_tx = false` when `History` is already mounted and
+    /// fetching its own summary, so `/transactions/summary` is not requested twice.
+    fn preload_account(self, include_tx: bool) {
         if !api::has_session() { return }
         bg(async move {
             let mut app = self;
@@ -701,7 +710,7 @@ impl App {
                 api::get("/auto_refill_status"),
                 api::get("/web/api_keys"),
                 private::spending(),
-                api::get(&summary_url),
+                async { if include_tx { Some(api::get(&summary_url).await) } else { None } },
             );
             if let Ok(v) = refill { app.auto_refill.set(v); }
             if let Ok(v) = keys {
@@ -710,7 +719,9 @@ impl App {
                 app.api_keys.set((limits, all));
             }
             app.wallet_spending.set(spending);
-            app.tx_summary_day.set(Some(summary));
+            if let Some(summary) = summary {
+                app.tx_summary_day.set(Some(summary));
+            }
         });
     }
     fn signed_in(mut self) {
@@ -718,7 +729,7 @@ impl App {
         bg(sync::tick(self)); // the account's chats, without waiting for the next round (30 s)
         self.refresh_balance();
         self.refresh_top_ups();
-        self.preload_account();
+        self.preload_account(true);
     }
     fn sign_out(mut self) {
         chat::stop_all(self);
@@ -765,7 +776,7 @@ impl App {
                 let now: std::collections::BTreeMap<String, i64> = list.iter().map(|t| (t.order_id.clone(), t.credited_cents)).collect();
                 let seen = self.top_up_seen.peek().clone();
                 let added: i64 = seen.as_ref().map_or(0, |s| list.iter().map(|t| (t.credited_cents - s.get(&t.order_id).copied().unwrap_or(0)).max(0)).sum());
-                let changed = seen.as_ref() != Some(&now);
+                let changed = seen.as_ref().map_or(!now.is_empty(), |s| s != &now);
                 self.top_up_seen.set(Some(now));
                 // A plan paid for just switched on.
                 let applied: Vec<String> = list.iter().filter(|t| t.applied()).map(|t| t.order_id.clone()).collect();
@@ -932,7 +943,7 @@ fn Root() -> Element {
         if *app.screen.peek() == Screen::Chat {
             app.refresh_balance();
             app.refresh_top_ups();
-            app.preload_account();
+            app.preload_account(true);
         }
         // Hydrate cached model catalog immediately off the UI thread so cold-start taps show rows at once.
         bg(async move {
@@ -1600,7 +1611,6 @@ fn NamedKeys() -> Element {
             wallet_spending.set(spending);
         }
     });
-    use_hook(load);
     let limits = app.api_keys.read().0;
     let held = held_in(&app.wallet_spending.read());
     let mut create = move || {
@@ -1785,7 +1795,7 @@ fn Account() -> Element {
     // screen that's gone.
     let mut load = move || {
         app.refresh_balance();
-        app.preload_account();
+        app.preload_account(false);
         if let Ok(mut r) = tx_rev.try_write() { *r += 1 }
     };
     use_hook(load);

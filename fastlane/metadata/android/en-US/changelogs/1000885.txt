@@ -1,0 +1,1 @@
+Faster, smoother streaming and loading: enabled HTTP/2 and gzip compression, throttled streaming redraws and scroll updates, stopped unnecessary chat re-renders during replies, and removed duplicate requests on startup and Account open.
