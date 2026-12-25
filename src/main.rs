@@ -8,6 +8,7 @@ mod api;
 mod chat;
 mod code;
 mod compact;
+mod i18n;
 mod private;
 mod sealed;
 mod files;
@@ -346,6 +347,12 @@ const scheduleSyncDom = () => {
   if (syncRaf) return;
   syncRaf = requestAnimationFrame(() => { syncRaf = 0; syncDom(); });
 };
+window.obsSetLang = (lang, followText) => {
+  if (lang) document.documentElement.lang = lang;
+  const f = document.getElementById('follow');
+  if (f && followText) f.textContent = followText;
+};
+dioxus.send({lang: navigator.language || ''});
 new MutationObserver(scheduleSyncDom).observe(document.body, {childList: true, subtree: true});
 syncDom();
 await new Promise(() => {});
@@ -429,12 +436,15 @@ struct Settings {
     encrypted: bool,
     #[serde(default = "yes")]
     notify_ready: bool,
+    /// App UI language: "" / "auto" (follow system language) or a code in `i18n::LANGUAGES`.
+    #[serde(default)]
+    language: String,
 }
 
 fn yes() -> bool { true }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false, notify_ready: true } }
+    fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false, notify_ready: true, language: String::new() } }
 }
 
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1095,12 +1105,21 @@ fn Root() -> Element {
         }
     });
 
+    use_effect(move || {
+        let lang = i18n::active(&app);
+        let html_lang = lang.html_lang();
+        let follow = i18n::tr(lang, "New messages below ↓");
+        js(&format!("window.obsSetLang && window.obsSetLang({html_lang:?}, {follow:?})"));
+    });
+
     use_future(move || async move {
         let mut app = app;
         let mut e = document::eval(&format!("{BRIDGE_IOS}{BRIDGE}"));
         schedule_katex(false);
         while let Ok(v) = e.recv::<Value>().await {
-            if let Some(s) = v["sandbox"].as_str() {
+            if let Some(tag) = v["lang"].as_str() {
+                i18n::set_system_locale(tag)
+            } else if let Some(s) = v["sandbox"].as_str() {
                 code::on_sandbox(s)
             } else if v["katex"] == true {
                 schedule_katex(true)
@@ -1441,21 +1460,41 @@ fn Login() -> Element {
             busy.set(false);
         });
     };
+    let lang = i18n::active(&app);
+    let t = |s: &'static str| i18n::tr(lang, s);
+    let current_lang = i18n::normalize_setting(&app.settings.read().language);
     rsx! {
         div { class: "login",
-            h1 { "Sign In" }
-            label { class: "field-label", r#for: "login-words", "Account code" }
+            h1 { {t("Sign In")} }
+            label { class: "field-label", r#for: "login-words", {t("Account code")} }
             input { r#type: "text", id: "login-words", autocomplete: "off", autocapitalize: "none", spellcheck: "false", class: "mono",
                 oninput: move |e| number.set(e.value()),
                 onkeydown: move |e| if e.key() == Key::Enter { sign_in(()) } }
-            button { class: "go", disabled: *busy.read(), onclick: move |_| sign_in(()), if *busy.read() { "Signing in…" } else { "Sign In" } }
+            button { class: "go", disabled: *busy.read(), onclick: move |_| sign_in(()), if *busy.read() { {t("Signing in…")} } else { {t("Sign In")} } }
             if let Some(e) = error.read().clone() { p { class: "err", "{e}" } }
             p { class: "muted center", style: "margin-top: 16px",
-                "Don't have an account? "
-                a { onclick: move |_| app.screen.set(Screen::Signup), "Create one" }
+                {t("Don't have an account? ")}
+                a { onclick: move |_| app.screen.set(Screen::Signup), {t("Create one")} }
             }
-            button { class: "bare guest", onclick: move |_| { app.screen.set(Screen::Chat); bg(code::load(app)) }, "Chat as a guest" }
-            p { class: "muted center", "No account, a free model, up to 30 messages an hour." }
+            button { class: "bare guest", onclick: move |_| { app.screen.set(Screen::Chat); bg(code::load(app)) }, {t("Chat as a guest")} }
+            p { class: "muted center", {t("No account, a free model, up to 30 messages an hour.")} }
+            div { class: "lang-login",
+                select {
+                    id: "login-language-select",
+                    class: "lang-select",
+                    aria_label: t("Language"),
+                    value: "{current_lang}",
+                    onchange: move |e| {
+                        let v = e.value();
+                        app.settings.write().language = if v == "auto" { String::new() } else { v };
+                        app.save_settings();
+                    },
+                    option { value: "auto", selected: current_lang == "auto", {t("Auto (System)")} }
+                    for (code, label) in i18n::LANGUAGES {
+                        option { key: "{code}", value: "{code}", selected: current_lang == *code, "{label}" }
+                    }
+                }
+            }
         }
     }
 }
@@ -1471,19 +1510,21 @@ fn Signup() -> Element {
     let mut credit = use_signal(|| None::<f64>);
     let mut referral = use_signal(String::new);
 
+    let lang = i18n::active(&app);
+    let t = |s: &'static str| i18n::tr(lang, s);
     // The words are shown once. We only keep a scrambled copy and can't show them again.
     if let Some(n) = created.read().clone() {
         return rsx! {
             div { class: "login center",
-                h1 { "Your account code" }
-                p { class: "muted", "Write it down. Lose it and the account is gone." }
+                h1 { {t("Your account code")} }
+                p { class: "muted", {t("Write it down. Lose it and the account is gone.")} }
                 if let Some(c) = *credit.read() { p { class: "ok", "{usd(c)} of starter credit is on your balance." } }
                 Words { text: n.clone() }
                 label { class: "check",
                     input { r#type: "checkbox", onchange: move |e| saved.set(e.checked()) }
-                    "I have saved my account code"
+                    {t("I have saved my account code")}
                 }
-                button { class: "go", disabled: !*saved.read(), onclick: move |_| { created.set(None); app.signed_in() }, "Start Chatting" }
+                button { class: "go", disabled: !*saved.read(), onclick: move |_| { created.set(None); app.signed_in() }, {t("Start Chatting")} }
             }
         };
     }
@@ -1506,19 +1547,19 @@ fn Signup() -> Element {
     };
     rsx! {
         div { class: "login", "data-back": "1",
-            h1 { "Create Account" }
-            p { class: "muted", "No email, no username, no password" }
+            h1 { {t("Create Account")} }
+            p { class: "muted", {t("No email, no username, no password")} }
             div { class: "info",
-                h4 { "How it works" }
-                p { "You get an account code, made on this phone. It's your only way to sign in, and we never see it." }
+                h4 { {t("How it works")} }
+                p { {t("You get an account code, made on this phone. It's your only way to sign in, and we never see it.")} }
             }
             label { class: "check",
                 input { r#type: "checkbox", onchange: move |e| tos.set(e.checked()) }
                 "I'm 18 or older and agree to the "
                 a { href: "{api::BASE}/terms", "Terms of Service" }
             }
-            if !PLAY { input { class: "field", autocomplete: "off", placeholder: "Referral code (optional)", oninput: move |e| referral.set(e.value()) } }
-            button { class: "go", disabled: *busy.read(), onclick: create, if *busy.read() { "Creating…" } else { "Create Account" } }
+            if !PLAY { input { class: "field", autocomplete: "off", placeholder: t("Referral code (optional)"), oninput: move |e| referral.set(e.value()) } }
+            button { class: "go", disabled: *busy.read(), onclick: create, if *busy.read() { {t("Creating…")} } else { {t("Create Account")} } }
             if let Some(e) = error.read().clone() { p { class: "err", "{e}" } }
             p { class: "muted center", style: "margin-top: 16px",
                 "Already have an account? "
@@ -1716,10 +1757,12 @@ fn NamedKeys() -> Element {
 #[component]
 fn AccountHeader() -> Element {
     let mut app = use_context::<App>();
+    let lang = i18n::active(&app);
+    let t = |s: &'static str| i18n::tr(lang, s);
     rsx! {
         div { class: "bar",
-            button { class: "icon", aria_label: "Back to chat", onclick: move |_| app.screen.set(Screen::Chat), "←" }
-            div { class: "title", "Account" }
+            button { class: "icon", aria_label: t("Back to chat"), onclick: move |_| app.screen.set(Screen::Chat), "←" }
+            div { class: "title", {t("Account")} }
             div { style: "width: 46px" }
         }
     }
@@ -1728,9 +1771,11 @@ fn AccountHeader() -> Element {
 #[component]
 fn NotificationPreferences() -> Element {
     let mut app = use_context::<App>();
+    let lang = i18n::active(&app);
+    let t = |s: &'static str| i18n::tr(lang, s);
     rsx! {
         div { class: "section",
-            h2 { "Notifications" }
+            h2 { {t("Notifications")} }
             div { class: "row",
                 label { class: "check grow", style: "justify-content: flex-start",
                     input { r#type: "checkbox", checked: app.settings.read().notify_ready,
@@ -1739,11 +1784,39 @@ fn NotificationPreferences() -> Element {
                             app.save_settings();
                         }
                     }
-                    "Answer ready in background"
+                    {t("Answer ready in background")}
                 }
             }
             div { class: "row end",
-                button { class: "bare", onclick: move |_| notification_settings(), "System notification settings" }
+                button { class: "bare", onclick: move |_| notification_settings(), {t("System notification settings")} }
+            }
+        }
+    }
+}
+
+#[component]
+fn LanguagePreferences() -> Element {
+    let mut app = use_context::<App>();
+    let lang = i18n::active(&app);
+    let t = |s: &'static str| i18n::tr(lang, s);
+    let current = i18n::normalize_setting(&app.settings.read().language);
+    rsx! {
+        div { class: "section", id: "language-section",
+            h2 { {t("Language")} }
+            select {
+                id: "language-select",
+                class: "field",
+                aria_label: t("Language"),
+                value: "{current}",
+                onchange: move |e| {
+                    let v = e.value();
+                    app.settings.write().language = if v == "auto" { String::new() } else { v };
+                    app.save_settings();
+                },
+                option { value: "auto", selected: current == "auto", {t("Auto (System)")} }
+                for (code, label) in i18n::LANGUAGES {
+                    option { key: "{code}", value: "{code}", selected: current == *code, "{label}" }
+                }
             }
         }
     }
@@ -1752,13 +1825,16 @@ fn NotificationPreferences() -> Element {
 #[component]
 fn GuestAccount() -> Element {
     let mut app = use_context::<App>();
+    let lang = i18n::active(&app);
+    let t = |s: &'static str| i18n::tr(lang, s);
     rsx! {
         div { class: "screen", "data-back": "1",
             AccountHeader {}
             div { class: "scroll",
                 NotificationPreferences {}
+                LanguagePreferences {}
                 div { class: "row end",
-                    button { class: "go", onclick: move |_| app.screen.set(Screen::Login), "Sign in" }
+                    button { class: "go", onclick: move |_| app.screen.set(Screen::Login), {t("Sign in")} }
                 }
             }
         }
@@ -1857,19 +1933,22 @@ fn Account() -> Element {
     let w = app.wallet.read().clone();
     let web_upgrade = PLAY && web_upgrade_allowed();
 
+    let lang = i18n::active(&app);
+    let t_str = |s: &'static str| i18n::tr(lang, s);
     rsx! {
         div { class: "screen", "data-back": "1",
             AccountHeader {}
             div { class: "scroll",
                 NotificationPreferences {}
+                LanguagePreferences {}
                 div { class: "section",
-                    h2 { "Balance" }
+                    h2 { {t_str("Balance")} }
                     div { class: "row",
                         div { class: "grow big", {(*app.balance.read()).map(usd).unwrap_or("…".into())} }
                         if !PLAY {
-                            button { class: "go", onclick: move |_| { let mut s = app.screen; s.set(Screen::Funds) }, "Add funds" }
+                            button { class: "go", onclick: move |_| { let mut s = app.screen; s.set(Screen::Funds) }, {t_str("Add funds")} }
                         } else if web_upgrade {
-                            button { class: "go", onclick: move |_| open_url(&format!("{}/account", api::BASE)), "Add funds" }
+                            button { class: "go", onclick: move |_| open_url(&format!("{}/account", api::BASE)), {t_str("Add funds")} }
                         }
                     }
                     // Where it is, when this phone's private wallet holds some: the API key spends
@@ -1877,12 +1956,12 @@ fn Account() -> Element {
                     if let (Some(all), held) = (*app.balance.read(), held_in(&mine.read())) {
                         if held >= 0.005 {
                             dl { class: "balance-split",
-                                dt { "On your account (API key)" }
+                                dt { {t_str("On your account (API key)")} }
                                 dd { class: "on-account", {usd((all - held).max(0.0))} }
-                                dt { "In this phone's private wallet" }
+                                dt { {t_str("In this phone's private wallet")} }
                                 dd { class: "in-wallet", {usd(held)} }
                             }
-                            a { class: "balance-how", onclick: move |_| open_url(&format!("{}/blog/unlinkable_inference#your-balance-and-your-api-key", api::BASE)), "How this works" }
+                            a { class: "balance-how", onclick: move |_| open_url(&format!("{}/blog/unlinkable_inference#your-balance-and-your-api-key", api::BASE)), {t_str("How this works")} }
                         }
                     }
                     if w.held_cents() > 0 && !PLAY {
@@ -1890,10 +1969,10 @@ fn Account() -> Element {
                     }
                     // Play allows saying where to pay, as plain text: no link, no button.
                     // Outside the US storefront, the App Store doesn't allow even this much (guideline 3.1.3(f)).
-                    if PLAY && !IOS { p { class: "muted", "Add funds and change plans on the website, obscurify.ai." } }
+                    if PLAY && !IOS { p { class: "muted", {t_str("Add funds and change plans on the website, obscurify.ai.")} } }
                 }
                 div { class: "section",
-                    h2 { "Plan" }
+                    h2 { {t_str("Plan")} }
                     if !t.is_null() {
                         // The plan list below marks the current plan; the Play
                         // build has no list, so it names the plan here.
@@ -1992,7 +2071,7 @@ fn Account() -> Element {
                 // the phone and shown first; only once it's saved does the account switch to it
                 // (the server gets only its account key).
                 div { class: "section",
-                    h2 { if crate::private::has_code() { "Account code" } else { "Account number" } }
+                    h2 { if crate::private::has_code() { {t_str("Account code")} } else { {t_str("Account number")} } }
                     if let Some(n) = new_number.read().clone() {
                         div { class: "info center", id: "new-words",
                             if *switched.read() {
@@ -2077,19 +2156,19 @@ fn Account() -> Element {
                 }
                 sync::SyncSection {}
                 div { class: "section", id: "api-keys",
-                    h2 { "API keys" }
+                    h2 { {t_str("API keys")} }
                     NamedKeys {}
                     p { class: "muted", style: "margin-top: 8px",
                         "Requests with these keys are tied to your account. To make API and agent requests unlinkable, like the chat, run the private-sessions proxy and point your tools at it. "
-                        a { onclick: move |_| open_url(&format!("{}/tutorials/private_sessions", api::BASE)), "Set it up" }
+                        a { onclick: move |_| open_url(&format!("{}/tutorials/private_sessions", api::BASE)), {t_str("Set it up")} }
                     }
                 }
                 if let Some(link) = referral.read()["referral_link"].as_str().filter(|_| !PLAY).map(String::from) {
                     div { class: "section",
-                        h2 { "Referrals" }
+                        h2 { {t_str("Referrals")} }
                         div { class: "row",
                             div { class: "grow mono", style: "font-size: 13px", "{link}" }
-                            button { class: "bare", onclick: { let l = link.clone(); move |_| app.copy(&l, "Link") }, "Copy" }
+                            button { class: "bare", onclick: { let l = link.clone(); move |_| app.copy(&l, "Link") }, {t_str("Copy")} }
                         }
                         if referral.read()["has_pending_bonus"] == true { p { class: "ok", "Your referral bonus is waiting: it's added once you've deposited ${referral.read()[\"deposit_threshold\"].as_str().unwrap_or(\"\")}." } }
                         p { class: "muted", "{referral.read()[\"referral_count\"]} joined · {referral.read()[\"pending_referrals\"]} pending. You both get ${referral.read()[\"bonus_amount\"].as_str().unwrap_or(\"\")} once they add ${referral.read()[\"deposit_threshold\"].as_str().unwrap_or(\"\")}." }
@@ -2097,30 +2176,30 @@ fn Account() -> Element {
                 }
                 if refill.read()["active"] == true {
                     div { class: "section",
-                        h2 { "Auto-refill" }
+                        h2 { {t_str("Auto-refill")} }
                         div { class: "row",
                             div { class: "grow muted", "Your old card refill is on." }
                             button { onclick: move |_| bg(async move {
                                 match api::post("/disable_auto_refill", json!({})).await { Ok(_) => { refill.set(json!({"active": false})); app.say("Auto-refill turned off") } Err(e) => app.say(e) }
-                            }), "Turn off" }
+                            }), {t_str("Turn off")} }
                         }
                     }
                 }
                 History { rev: tx_rev, mine, tier }
                 div { class: "section",
                     if *confirm.read() == Some("out") {
-                        p { class: "muted", "Chats on this phone are deleted. Make sure you have your account code (or number)." }
+                        p { class: "muted", {t_str("Chats on this phone are deleted. Make sure you have your account code (or number).")} }
                         if w.held_cents() > 0 { p { class: "muted", "{cents(w.held_cents())} in blind vouchers stays on this phone and goes to the next account that signs in." } }
                         div { class: "row",
-                            button { class: "danger", onclick: move |_| app.sign_out(), "Sign out" }
-                            button { class: "bare", onclick: move |_| confirm.set(None), "Cancel" }
+                            button { class: "danger", onclick: move |_| app.sign_out(), {t_str("Sign out")} }
+                            button { class: "bare", onclick: move |_| confirm.set(None), {t_str("Cancel")} }
                         }
                     } else {
-                        button { class: "danger", onclick: move |_| confirm.set(Some("out")), "Sign out" }
+                        button { class: "danger", onclick: move |_| confirm.set(Some("out")), {t_str("Sign out")} }
                     }
                 }
                 div { class: "section",
-                    h2 { "Delete account" }
+                    h2 { {t_str("Delete account")} }
                     if *confirm.read() == Some("delete") {
                         p { class: "muted", "Your account code or number, API key and sign-ins are erased for good, and the balance and plan are lost. Payment records stay, with nothing that links them to you. Chats on this phone and their synced copy are deleted." }
                         div { class: "row",
@@ -2139,11 +2218,11 @@ fn Account() -> Element {
                                     }
                                     deleting.set(false);
                                 })
-                            }, if *deleting.read() { "Deleting…" } else { "Delete for good" } }
-                            button { class: "bare", onclick: move |_| confirm.set(None), "Cancel" }
+                            }, if *deleting.read() { {t_str("Deleting…")} } else { {t_str("Delete for good")} } }
+                            button { class: "bare", onclick: move |_| confirm.set(None), {t_str("Cancel")} }
                         }
                     } else {
-                        button { class: "danger", onclick: move |_| confirm.set(Some("delete")), "Delete account…" }
+                        button { class: "danger", onclick: move |_| confirm.set(Some("delete")), {t_str("Delete account…")} }
                     }
                 }
             }
@@ -2230,15 +2309,17 @@ fn History(rev: ReadSignal<u32>, mine: ReadSignal<Value>, tier: ReadSignal<Value
             (false, false) => t.format(if this_year { "%b %-d, %-I:%M %p" } else { "%b %-d %Y, %-I:%M %p" }).to_string(),
         }
     };
+    let lang = i18n::active(&app);
+    let t_str = |s: &'static str| i18n::tr(lang, s);
     let unit = match view() { "week" => "week", "month" => "month", _ => "day" };
     let result = data.read().clone().or(fallback_day);
     rsx! {
         div { class: "section history",
-            h2 { "Transactions" }
+            h2 { {t_str("Transactions")} }
             div { class: "seg",
                 for (v, name) in [("day", "Daily"), ("week", "Weekly"), ("month", "Monthly"), ("all", "All")] {
                     button { class: if view() == v { "on" } else { "" },
-                        onclick: move |_| { view.set(v); offset.set(0); period.set(None); p_offset.set(0) }, "{name}" }
+                        onclick: move |_| { view.set(v); offset.set(0); period.set(None); p_offset.set(0) }, {t_str(name)} }
                 }
             }
             if let Some(p) = period() {
@@ -2608,24 +2689,26 @@ fn Funds() -> Element {
     let is_blind = *blind.read();
     let restart = move || if buying { start.call(()) };
 
+    let lang = i18n::active(&app);
+    let t_str = |s: &'static str| i18n::tr(lang, s);
     rsx! {
         div { class: "screen", "data-back": "1",
             div { class: "bar",
                 button { class: "icon", onclick: move |_| { let mut s = app.screen; s.set(Screen::Account) }, "←" }
-                div { class: "title", {plan.as_ref().map(|p| p.name.clone()).unwrap_or("Add funds".into())} }
+                div { class: "title", {plan.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| t_str("Add funds").into())} }
                 div { style: "width: 46px" }
             }
             div { class: "scroll",
                 if order.is_none() || buying {
                     div { class: "section stack",
-                        h2 { "Payment method" }
+                        h2 { {t_str("Payment method")} }
                         div { class: "seg methods",
                             for (id, label) in METHODS {
                                 button { class: if m == id { "on" } else { "" }, "aria-pressed": if m == id { "true" } else { "false" }, onclick: move |_| { method.set(id); restart() },
                                     for i in if id == "EVM" { &["USDT", "ETH"][..] } else { std::slice::from_ref(&id) } {
                                         span { class: "ico", dangerous_inner_html: pay_icon(i) }
                                     }
-                                    "{label}"
+                                    {t_str(label)}
                                 }
                             }
                         }

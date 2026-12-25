@@ -1242,9 +1242,11 @@ pub fn SyncSection() -> Element {
     // and switching the account to words turns it on.
     use_effect(move || { let _ = REFRESH.read(); if JOIN_ASK.read().is_none() && !*busy.peek() { enabled.set(on()) } });
     let _ = REFRESH.read();
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     rsx! {
         div { class: "section",
-            h2 { "Sync" }
+            h2 { {t("Sync")} }
             if plan_off() {
                 p { class: "muted", id: "sync-plan-off", "Encrypted sync comes with a plan. Until then chats stay on this phone." }
             } else if !available() {

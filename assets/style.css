@@ -39,6 +39,8 @@ a { color: var(--g); text-decoration: none; }
 
 /* login */
 .login { display: flex; flex-direction: column; justify-content: center; gap: 16px; height: 100%; padding: 32px 24px; }
+.lang-login { display: flex; justify-content: center; margin-top: 8px; }
+.lang-select { padding: 8px 12px; font-size: 14px; color: var(--m); }
 .login h1 { font-size: 28px; font-weight: 400; color: var(--g); }
 .login input { padding: 14px; letter-spacing: .1em; text-align: center; font-size: 18px; }
 .number { font-size: min(22px, 4.8vw); letter-spacing: .02em; white-space: nowrap; text-align: center; color: var(--g); border: 1px solid var(--g); border-radius: 8px; padding: 14px 8px; }

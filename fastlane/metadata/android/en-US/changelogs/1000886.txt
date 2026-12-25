@@ -1,0 +1,1 @@
+Added a Language setting in Account (and on Sign In) with automatic system language detection and support for English, Simplified Chinese, Spanish, French, German, Portuguese, Italian, Japanese, Korean, and Russian.

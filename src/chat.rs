@@ -1960,6 +1960,8 @@ pub const IMAGES_NOT_SUPPORTED: &str = "This model does not support images.";
 #[component]
 fn MessageList() -> Element {
     let app = use_context::<App>();
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     let is_streaming = use_memo(move || {
         let id = app.conv.read().id.clone();
         app.runs.read().contains_key(&id)
@@ -1977,15 +1979,15 @@ fn MessageList() -> Element {
                 let code_on = crate::code::code_on(&app);
                 let paid_tools = app.code.read().paid_tools;
                 rsx! {
-                    div { class: "empty", "Ask anything."
+                    div { class: "empty", {t("Ask anything.")}
                         if capable && (tools_on || code_on) {
-                            p { class: "muted", {match (code_on, tools_on, paid_tools) {
+                            p { class: "muted", {t(match (code_on, tools_on, paid_tools) {
                                 (true, true, true) => "It can run code, make charts and pages, search the web and use paid tools billed to your balance.",
                                 (true, true, false) => "It can run code, make charts and pages and search the web.",
                                 (true, false, _) => "It can run code and make charts and pages.",
                                 (false, _, true) => "It can search the web and use paid tools billed to your balance.",
                                 (false, _, false) => "It can search the web.",
-                            }} }
+                            })} }
                         }
                     }
                 }
@@ -2025,6 +2027,8 @@ fn OverlayHost() -> Element {
 #[component]
 fn PlusMenu(code_enabled: bool, capable: bool, tools_able: bool, separate: bool, tools_on: bool, code_on: bool, encrypted: bool, tor_on: bool) -> Element {
     let mut app = use_context::<App>();
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     let mut menu = use_signal(|| false);
     rsx! {
         if *menu.read() {
@@ -2043,7 +2047,7 @@ fn PlusMenu(code_enabled: bool, capable: bool, tools_able: bool, separate: bool,
                     svg { view_box: "0 0 24 24", width: "20", height: "20",
                         path { d: "M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
                     }
-                    span { class: "label", "Attach files" }
+                    span { class: "label", {t("Attach files")} }
                 }
                 // Tools and Code on or off; the menu stays open to show the change.
                 if code_enabled {
@@ -2056,7 +2060,7 @@ fn PlusMenu(code_enabled: bool, capable: bool, tools_able: bool, separate: bool,
                         svg { view_box: "0 0 24 24", width: "20", height: "20",
                             path { d: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
                         }
-                        span { class: "label", "Tools" }
+                        span { class: "label", {t("Tools")} }
                         span { class: "switch" }
                     }
                     if separate {
@@ -2070,7 +2074,7 @@ fn PlusMenu(code_enabled: bool, capable: bool, tools_able: bool, separate: bool,
                             svg { view_box: "0 0 24 24", width: "20", height: "20",
                                 path { d: "m8 7-5 5 5 5M16 7l5 5-5 5", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
                             }
-                            span { class: "label", "Code" }
+                            span { class: "label", {t("Code")} }
                             span { class: "switch" }
                         }
                     }
@@ -2131,6 +2135,8 @@ pub fn ChatView() -> Element {
         send(app, t);
     };
 
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     rsx! {
         div { class: "screen",
             div { class: "bar",
@@ -2151,7 +2157,7 @@ pub fn ChatView() -> Element {
                 LiveMsgView {}
             }
             if is_waiting {
-                div { class: "waiting", "Waiting for Obscurify. This picks up by itself." }
+                div { class: "waiting", {t("Waiting for Obscurify. This picks up by itself.")} }
             }
             if let Some(at) = *crate::private::REFILLING.read() {
                 div { class: "waiting", id: "private-wait", {refilling_text(at)} }
@@ -2162,10 +2168,10 @@ pub fn ChatView() -> Element {
                         "Low balance (" {crate::usd(rem)} " left)"
                         if !PLAY {
                             " · "
-                            a { onclick: move |_| app.screen.set(Screen::Funds), "Add funds" }
+                            a { onclick: move |_| app.screen.set(Screen::Funds), {t("Add funds")} }
                         } else if crate::web_upgrade_allowed() {
                             " · "
-                            a { onclick: move |_| crate::open_url(&format!("{}/account", api::BASE)), "Add funds" }
+                            a { onclick: move |_| crate::open_url(&format!("{}/account", api::BASE)), {t("Add funds")} }
                         }
                         " "
                         button { class: "bare", onclick: move |_| app.low_dismissed.set(true), "✕" }
@@ -2188,7 +2194,7 @@ pub fn ChatView() -> Element {
                     }
                 }
                 div { class: "line",
-                    textarea { id: "composer", rows: 1, placeholder: if is_temp() { "Temporary chat" } else { "Message" }, oninput: move |e| {
+                    textarea { id: "composer", rows: 1, placeholder: if is_temp() { t("Temporary chat") } else { t("Message") }, oninput: move |e| {
                         let v = e.value();
                         let nonempty = !v.trim().is_empty();
                         *draft.peek().borrow_mut() = v;
@@ -2326,6 +2332,8 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
             }
         };
     }
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     let (think, answer) = split_think(&m.content);
     let reasoning = if m.reasoning.is_empty() { think.to_string() } else { m.reasoning.clone() };
     let html = md(answer);
@@ -2375,18 +2383,18 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
             if last || !live && !m.error {
                 div { class: "meta",
                     if !m.error {
-                        button { class: "bare", onclick: { let t = answer.to_string(); move |_| app.copy(&t, "Answer") }, "Copy" }
-                        button { class: "bare", onclick: move |_| { let r = !*raw.peek(); raw.set(r) }, if *raw.read() { "Rendered" } else { "Raw" } }
-                        if PLAY { button { class: "bare report-btn", onclick: move |_| { let r = !*reporting.peek(); reporting.set(r) }, "Report" } }
+                        button { class: "bare", onclick: { let t = answer.to_string(); move |_| app.copy(&t, "Answer") }, {t("Copy")} }
+                        button { class: "bare", onclick: move |_| { let r = !*raw.peek(); raw.set(r) }, if *raw.read() { {t("Rendered")} } else { {t("Raw")} } }
+                        if PLAY { button { class: "bare report-btn", onclick: move |_| { let r = !*reporting.peek(); reporting.set(r) }, {t("Report")} } }
                     }
                     // An answer with tool work continues from it: paid calls aren't made again.
                     // Retry only shows on a failed answer.
                     if last && !m.interrupted.is_empty() {
-                        button { class: "go continue", onclick: move |_| crate::code::resume(app), "Continue" }
+                        button { class: "go continue", onclick: move |_| crate::code::resume(app), {t("Continue")} }
                     } else if last && m.error && !m.trace.is_empty() {
-                        button { class: "bare", onclick: move |_| crate::code::resume(app), "Retry" }
+                        button { class: "bare", onclick: move |_| crate::code::resume(app), {t("Retry")} }
                     } else if last && m.error {
-                        button { class: "bare", onclick: move |_| { app.conv.write().messages.pop(); run(app) }, "Retry" }
+                        button { class: "bare", onclick: move |_| { app.conv.write().messages.pop(); run(app) }, {t("Retry")} }
                     }
                     // Back to the question this answered: later messages go, as on the web.
                     button { class: "bare", onclick: move |_| {
@@ -2398,7 +2406,7 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
                         app.docs.set(q.files);
                         js(&format!("const c = document.getElementById('composer'); c.value = {:?}; c.dispatchEvent(new Event('input', {{bubbles: true}})); c.focus()", q.content));
                         save(app);
-                    }, "Edit" }
+                    }, {t("Edit")} }
                     if !m.model.is_empty() { span { " · {app.model_name(&m.model)}" } }
                 }
             }
@@ -2699,6 +2707,8 @@ fn Drawer() -> Element {
         temp_rows.into_iter().chain(all_convs.iter().cloned()).map(|m| (m, None)).collect()
     };
     use crate::tor::Status;
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     let tor = TOR.read().clone();
     let mut always = use_signal(crate::tor::always);
     rsx! {
@@ -2706,9 +2716,9 @@ fn Drawer() -> Element {
         div { class: "drawer",
             div { class: "bar",
                 div { class: "title", style: "text-align: left; padding-left: 8px",
-                    if searching { "{rows.len()} found" } else { "Chats" }
+                    if searching { "{rows.len()} found" } else { {t("Chats")} }
                 }
-                button { class: "bare", onclick: move |_| { new_chat(app); app.overlay.set(Overlay::None) }, "New chat" }
+                button { class: "bare", onclick: move |_| { new_chat(app); app.overlay.set(Overlay::None) }, {t("New chat")} }
             }
             // Quick controls, as on the web (which also has Local; the app has no local models).
             div { class: "quick",
@@ -2716,25 +2726,25 @@ fn Drawer() -> Element {
                     onclick: move |_| { toggle_temp(app); app.overlay.set(Overlay::None) },
                     svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round",
                         circle { cx: "12", cy: "12", r: "9", stroke_dasharray: "3 3" } path { d: "M12 7v5l3 2" } }
-                    span { "Temp" }
+                    span { {t("Temp")} }
                 }
                 button { class: if encrypted { "q on" } else { "q" }, id: "encrypted", aria_pressed: "{encrypted}",
                     onclick: move |_| { toggle_encrypted(app); app.overlay.set(Overlay::None) },
                     svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
                         rect { x: "5", y: "11", width: "14", height: "10", rx: "2" } path { d: "M8 11V7a4 4 0 0 1 8 0v4" } }
-                    span { "E2EE" }
+                    span { {t("E2EE")} }
                 }
                 if !PLAY { button { class: match &tor { Status::On => "q on", Status::Connecting => "q busy", Status::Failed(_) => "q fail", Status::Off => "q" },
                     id: "tor", aria_pressed: "{tor != Status::Off}",
                     onclick: move |_| toggle_tor(app),
                     svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor", stroke_width: "2",
                         circle { cx: "12", cy: "13", r: "8" } circle { cx: "12", cy: "13", r: "5" } circle { cx: "12", cy: "13", r: "2" } }
-                    span { {match &tor { Status::Connecting => "Tor…", _ => "Tor" }} }
+                    span { {t(match &tor { Status::Connecting => "Tor…", _ => "Tor" })} }
                 } }
                 button { class: "q danger", id: "wipe", onclick: move |_| wiping.set(true),
                     svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round",
                         path { d: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" } }
-                    span { "Wipe" }
+                    span { {t("Wipe")} }
                 }
             }
             if !PLAY && (tor != Status::Off || always()) {
@@ -2746,15 +2756,15 @@ fn Drawer() -> Element {
                             always.set(on);
                             if on && !crate::tor::wanted() { crate::tor::start(); watch_tor(app) }
                         } }
-                    "Always connect through Tor"
+                    {t("Always connect through Tor")}
                 }
             }
             if wiping() {
                 div { class: "wipe-ask",
-                    p { "Delete every chat and setting on this phone? It can't be undone. You stay signed in, and vouchers you haven't added yet are kept." }
+                    p { {t("Delete every chat and setting on this phone? It can't be undone. You stay signed in, and vouchers you haven't added yet are kept.")} }
                     div { class: "row",
-                        button { onclick: move |_| wiping.set(false), "Cancel" }
-                        button { class: "danger", id: "wipe-yes", onclick: move |_| { wiping.set(false); wipe(app) }, "Wipe" }
+                        button { onclick: move |_| wiping.set(false), {t("Cancel")} }
+                        button { class: "danger", id: "wipe-yes", onclick: move |_| { wiping.set(false); wipe(app) }, {t("Wipe")} }
                     }
                 }
             }
@@ -2764,16 +2774,16 @@ fn Drawer() -> Element {
                         key: "rename-{rid}",
                         class: "field rename-input",
                         initial_value: "{rename_draft.peek().borrow()}",
-                        placeholder: "Chat title",
+                        placeholder: t("Chat title"),
                         oninput: move |e| *rename_draft.peek().borrow_mut() = e.value(),
                     }
                     div { class: "row end",
-                        button { onclick: move |_| renaming.set(None), "Cancel" }
+                        button { onclick: move |_| renaming.set(None), {t("Cancel")} }
                         button { class: "go", id: "rename-save", onclick: { let rid = rid.clone(); move |_| {
                             let title = rename_draft.peek().borrow().clone();
                             rename_chat(app, &rid, &title);
                             renaming.set(None);
-                        } }, "Save" }
+                        } }, {t("Save")} }
                     }
                 }
             }
@@ -2783,7 +2793,7 @@ fn Drawer() -> Element {
                         id: "chat-find",
                         class: "find",
                         r#type: "search",
-                        placeholder: "Search titles and chats",
+                        placeholder: t("Search titles and chats"),
                         autocomplete: "off",
                         spellcheck: "false",
                         initial_value: "{q}",
@@ -2794,11 +2804,11 @@ fn Drawer() -> Element {
                             class: if recent { "chip on" } else { "chip" },
                             aria_pressed: "{recent}",
                             onclick: move |_| app.find_recent.set(!recent),
-                            "Recent"
+                            {t("Recent")}
                         }
                         button {
                             class: "bare clear",
-                            aria_label: "Clear search",
+                            aria_label: t("Clear search"),
                             onclick: move |_| {
                                 app.find.set(String::new());
                                 js("const f = document.getElementById('chat-find'); if (f) f.value = '';");
@@ -2809,8 +2819,8 @@ fn Drawer() -> Element {
                 }
             }
             div { class: "scroll", style: "padding: 0",
-                if rows.is_empty() && all_convs.is_empty() { p { class: "muted", style: "padding: 16px", if crate::sync::arriving() { "Loading chats…" } else { "No chats yet" } } }
-                else if searching && rows.is_empty() { p { class: "muted", style: "padding: 16px", "No chats match" } }
+                if rows.is_empty() && all_convs.is_empty() { p { class: "muted", style: "padding: 16px", if crate::sync::arriving() { {t("Loading chats…")} } else { {t("No chats yet")} } } }
+                else if searching && rows.is_empty() { p { class: "muted", style: "padding: 16px", {t("No chats match")} } }
                 for (m, hit) in rows {
                     {
                         let is_busy = running_ids.contains(&m.id);
@@ -2840,8 +2850,8 @@ fn Drawer() -> Element {
                                     }
                                 }
                                 if confirm.read().as_deref() == Some(&m.id) {
-                                    button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { *rename_draft.peek().borrow_mut() = t.clone(); renaming.set(Some(id.clone())); confirm.set(None) } }, "Rename" }
-                                    button { class: "danger", style: "padding: 4px 10px", onclick: { let id = m.id.clone(); move |_| { delete(app, &id); confirm.set(None) } }, "Delete" }
+                                    button { class: "bare", style: "padding: 4px 8px", onclick: { let id = m.id.clone(); let t = m.title.clone(); move |_| { *rename_draft.peek().borrow_mut() = t.clone(); renaming.set(Some(id.clone())); confirm.set(None) } }, {t("Rename")} }
+                                    button { class: "danger", style: "padding: 4px 10px", onclick: { let id = m.id.clone(); move |_| { delete(app, &id); confirm.set(None) } }, {t("Delete")} }
                                 } else {
                                     button { class: "bare", onclick: { let id = m.id.clone(); move |_| confirm.set(Some(id.clone())) }, "✕" }
                                 }
@@ -2853,13 +2863,13 @@ fn Drawer() -> Element {
             div { class: "foot",
                 if api::has_session() {
                     button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Account) },
-                        span { "Account" }
+                        span { {t("Account")} }
                         // A plan with weekly limits shows its usage instead of dollars.
                         if !app.plan.read()["usage_week"].is_object() && let Some(b) = *app.balance.read() { span { class: "bal", {usd(b)} } }
                     }
                     crate::UsageBars {}
                 } else {
-                    button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Account) }, span { "Account" } }
+                    button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Account) }, span { {t("Account")} } }
                 }
                 // GitHub, X and Reddit above More info; API docs on the bottom line to save a row.
                 // Not in the Play build: those pages sell plans and list uncensored models,
@@ -2873,21 +2883,21 @@ fn Drawer() -> Element {
                         svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "currentColor", path { d: "M12 0C5.373 0 0 5.373 0 12c0 3.314 1.343 6.314 3.515 8.485l-2.286 2.286C.775 23.225 1.097 24 1.738 24H12c6.627 0 12-5.373 12-12S18.627 0 12 0Zm4.388 3.199c1.104 0 1.999.895 1.999 1.999 0 1.105-.895 2-1.999 2-.946 0-1.739-.657-1.947-1.539v.002c-1.147.162-2.032 1.15-2.032 2.341v.007c1.776.067 3.4.567 4.686 1.363.473-.363 1.064-.58 1.707-.58 1.547 0 2.802 1.254 2.802 2.802 0 1.117-.655 2.081-1.601 2.531-.088 3.256-3.637 5.876-7.997 5.876-4.361 0-7.905-2.617-7.998-5.87-.954-.447-1.614-1.415-1.614-2.538 0-1.548 1.255-2.802 2.803-2.802.645 0 1.239.218 1.712.585 1.275-.79 2.881-1.291 4.64-1.365v-.01c0-1.663 1.263-3.034 2.88-3.207.188-.911.993-1.595 1.959-1.595Zm-8.085 8.376c-.784 0-1.459.78-1.506 1.797-.047 1.016.64 1.429 1.426 1.429.786 0 1.371-.369 1.418-1.385.047-1.017-.553-1.841-1.338-1.841Zm7.406 0c-.786 0-1.385.824-1.338 1.841.047 1.017.634 1.385 1.418 1.385.785 0 1.473-.413 1.426-1.429-.046-1.017-.721-1.797-1.506-1.797Zm-3.703 4.013c-.974 0-1.907.048-2.77.135-.147.015-.241.168-.183.305.483 1.154 1.622 1.964 2.953 1.964 1.33 0 2.47-.81 2.953-1.964.057-.137-.037-.29-.184-.305-.863-.087-1.795-.135-2.769-.135Z" } } }
                 } }
                 if !PLAY { details { class: "more",
-                    summary { "More info" }
+                    summary { {t("More info")} }
                     div { class: "links",
-                        a { href: "{api::BASE}/tools", "All tools" }
-                        a { href: "{api::BASE}/models", "All models" }
-                        a { href: "{api::BASE}/about", "About" }
-                        a { href: "{api::BASE}/faq", "FAQ" }
-                        a { href: "{api::BASE}/guides", "Guides" }
+                        a { href: "{api::BASE}/tools", {t("All tools")} }
+                        a { href: "{api::BASE}/models", {t("All models")} }
+                        a { href: "{api::BASE}/about", {t("About")} }
+                        a { href: "{api::BASE}/faq", {t("FAQ")} }
+                        a { href: "{api::BASE}/guides", {t("Guides")} }
                     }
                 } }
                 div { class: "legal",
-                    if !PLAY { a { href: "{api::BASE}/api-docs", "API docs" } }
-                    a { href: "{api::BASE}/privacy", "Privacy" }
-                    a { href: "{api::BASE}/terms", "Terms" }
-                    a { href: "{api::BASE}/canary", "Canary" }
-                    a { href: "{api::BASE}/contact", "Support" }
+                    if !PLAY { a { href: "{api::BASE}/api-docs", {t("API docs")} } }
+                    a { href: "{api::BASE}/privacy", {t("Privacy")} }
+                    a { href: "{api::BASE}/terms", {t("Terms")} }
+                    a { href: "{api::BASE}/canary", {t("Canary")} }
+                    a { href: "{api::BASE}/contact", {t("Support")} }
                 }
             }
         }
@@ -3221,17 +3231,19 @@ fn Models() -> Element {
     let sortable = listed.len() > 1;
     let (usable, locked) = if ordering { (vec![], vec![]) } else { (usable, locked) };
 
+    let lang = crate::i18n::active(&app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     rsx! {
         div { class: "drawer", "data-back": "1", style: "width: 100%; max-width: none; border: 0",
             div { class: "bar",
                 button { class: "icon", onclick: move |_| app.overlay.set(Overlay::None), "←" }
-                div { class: "title", "Model" }
+                div { class: "title", {t("Model")} }
                 div { style: "width: 46px" }
             }
-            input { class: "search", placeholder: "Search models", oninput: move |e| q.set(e.value()) }
+            input { class: "search", placeholder: t("Search models"), oninput: move |e| q.set(e.value()) }
             div { class: "toggles", style: "padding: 0 12px 8px",
                 for (k, off) in chips {
-                    button { class: format!("chip{}{}", if c == k && query.is_empty() { " on" } else { "" }, if off { " locked" } else { "" }), onclick: move |_| cat.set(k), "{k}" }
+                    button { class: format!("chip{}{}", if c == k && query.is_empty() { " on" } else { "" }, if off { " locked" } else { "" }), onclick: move |_| cat.set(k), {t(k)} }
                 }
             }
             div { class: "toggles providers", style: "padding: 0 12px 8px",
@@ -3241,11 +3253,11 @@ fn Models() -> Element {
                 }
             }
             div { class: "scroll", style: "padding: 0",
-                if usable.is_empty() && locked.is_empty() && listed.is_empty() { p { class: "muted", style: "padding: 16px", if c == "Favorites" { "Star models to keep them here." } else { "No models" } } }
-                for (m, n, gone) in listed { ModelRow { key: "fav-{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: n, gone, sortable, new_chats: new_chats.as_ref() == Some(&m.id) } }
-                for m in usable { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: None } }
-                if !locked.is_empty() { h2 { class: "group", if !PLAY || crate::web_upgrade_allowed() { "Upgrade to use" } else { "Not on your plan" } } }
-                for (m, n) in locked { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: Some(n) } }
+                if usable.is_empty() && locked.is_empty() && listed.is_empty() { p { class: "muted", style: "padding: 16px", if c == "Favorites" { {t("Star models to keep them here.")} } else { {t("No models")} } } }
+                for (m, n, gone) in listed { ModelRow { key: "fav-{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: n, lang, gone, sortable, new_chats: new_chats.as_ref() == Some(&m.id) } }
+                for m in usable { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: None, lang } }
+                if !locked.is_empty() { h2 { class: "group", if !PLAY || crate::web_upgrade_allowed() { {t("Upgrade to use")} } else { {t("Not on your plan")} } } }
+                for (m, n) in locked { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: Some(n), lang } }
             }
         }
     }
@@ -3293,12 +3305,13 @@ pub fn pick_model_row(mut app: App, id: &str) {
 /// `sortable`: in the Favorites list, the row has a handle to drag it by (see BRIDGE).
 /// `new_chats`: the favorite new chats start on.
 #[component]
-fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[props(default)] gone: bool, #[props(default)] sortable: bool, #[props(default)] new_chats: bool) -> Element {
+fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, lang: crate::i18n::Lang, #[props(default)] gone: bool, #[props(default)] sortable: bool, #[props(default)] new_chats: bool) -> Element {
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
     let class = format!("pick row{}{}", if selected { " on" } else { "" }, if needs.is_some() || gone || !m.available { " locked" } else { "" });
     rsx! {
         div { class, style: "padding: 10px 16px", aria_disabled: (gone || !m.available).then_some("true"), "data-model-id": "{m.id}", "data-fav": sortable.then(|| m.id.clone()),
             div { class: "grow",
-                div { "{m.name}" if !gone && !m.available { " (Unavailable)" } if new_chats { span { class: "new-chats", "New chats" } } }
+                div { "{m.name}" if !gone && !m.available { {t(" (Unavailable)")} } if new_chats { span { class: "new-chats", {t("New chats")} } } }
                 if !m.provider_label.is_empty() || m.zdr || m.tee {
                     div { class: if m.provider_label.is_empty() { "provider bare" } else { "provider" },
                         if !m.provider_label.is_empty() { "{m.provider_label}" }
@@ -3306,7 +3319,7 @@ fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[
                         if m.tee { span { class: "badge", "TEE" } }
                     }
                 }
-                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} } }
+                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { {t("No longer offered")} } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} } }
             }
             button { class: "bare star", style: if fav { "color: var(--g)" } else { "" }, if fav { "★" } else { "☆" } }
             if sortable {
