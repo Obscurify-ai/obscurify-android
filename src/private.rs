@@ -8,16 +8,12 @@
 //! Encrypted mode goes on the chat's session too: its attestation, sealed request and receipts.
 //! The account page and buying vouchers still use the signed-in session.
 //!
-//! The manager keeps the wallet stocked ahead of time: it asks the account at random times, when
-//! the app opens, and when a payment or plan change shows up here (`money_added`), so a chat
-//! rarely needs it. A chat the wallet can't pay is funded from the account at once (the library's
-//! default), and goes on without waiting. What a refusal says comes from what the phone holds and
-//! what the account said when it last refused a top-up (a plan's limit used up), never from asking
-//! the account again because of the chat.
+//! Every `Manager` call (including RSA blind-voucher restore/tick) runs on Tokio's worker pool
+//! (`on_worker`), never on Dioxus's UI thread (`Thread-2`), so background crypto never blocks taps.
 
 use crate::{api, store};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use unlinkable_inference::manager::Manager;
 use unlinkable_inference::seed::{account_keys, normalize_credential, AccountKeys, Credential, Seed};
 
@@ -32,6 +28,48 @@ fn state() -> &'static tokio::sync::Mutex<Option<Manager>> {
     S.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
+fn seed_cache() -> &'static Mutex<Option<Option<String>>> {
+    static C: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn kind_cache() -> &'static Mutex<Option<Option<String>>> {
+    static C: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_seed() -> Option<String> {
+    let mut g = seed_cache().lock().unwrap();
+    if let Some(ref v) = *g {
+        return v.clone();
+    }
+    let v = store::load::<Option<String>>(SEED_FILE);
+    *g = Some(v.clone());
+    v
+}
+
+fn set_seed_cache(v: Option<String>) {
+    *seed_cache().lock().unwrap() = Some(v);
+}
+
+fn cached_kind() -> Option<String> {
+    let mut g = kind_cache().lock().unwrap();
+    if let Some(ref v) = *g {
+        return v.clone();
+    }
+    let v = store::load::<Option<String>>(KIND_FILE);
+    *g = Some(v.clone());
+    v
+}
+
+fn set_kind_cache(v: Option<String>) {
+    *kind_cache().lock().unwrap() = Some(v);
+}
+
+async fn on_worker<T: Send + 'static>(f: impl std::future::Future<Output = T> + Send + 'static) -> Option<T> {
+    tokio::spawn(f).await.ok()
+}
+
 /// While a chat waits for the wallet to refill (only when the manager is set to wait instead of
 /// funding at once): about when it goes on (Unix seconds). The chat screen shows it above the
 /// composer.
@@ -39,7 +77,7 @@ pub static REFILLING: dioxus::prelude::GlobalSignal<Option<u64>> = dioxus::prelu
 static REFILL_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// On: there is a seed from signing in on this phone.
-pub fn on() -> bool { store::load::<Option<String>>(SEED_FILE).is_some() }
+pub fn on() -> bool { cached_seed().is_some() }
 
 /// The account key and seed for an account code or a 16-digit number, kept nowhere. Argon2id is
 /// slow on purpose, so it runs off the UI thread.
@@ -54,7 +92,9 @@ pub async fn keys_of(code_or_number: &str) -> Result<AccountKeys, String> {
 /// the wallet and which kind it was.
 pub async fn keys(code_or_number: &str) -> Result<String, String> {
     let k = keys_of(code_or_number).await?;
-    store::save(SEED_FILE, &Some(k.seed.0.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    let hex: String = k.seed.0.iter().map(|b| format!("{b:02x}")).collect();
+    store::save(SEED_FILE, &Some(hex.clone()));
+    set_seed_cache(Some(hex));
     set_kind(kind_of(code_or_number).unwrap_or("number"));
     // A sign-in replaces whatever key chat sync moved to after a switch here (sync.rs), which may
     // belong to another account if that session ended without signing out.
@@ -71,8 +111,12 @@ pub fn kind_of(input: &str) -> Option<&'static str> {
 }
 
 /// This phone signed in with an account code (or converted to one).
-pub fn has_code() -> bool { store::load::<Option<String>>(KIND_FILE).as_deref() == Some("code") }
-pub fn set_kind(kind: &str) { store::save(KIND_FILE, &Some(kind.to_string())) }
+pub fn has_code() -> bool { cached_kind().as_deref() == Some("code") }
+pub fn set_kind(kind: &str) {
+    let v = Some(kind.to_string());
+    store::save(KIND_FILE, &v);
+    set_kind_cache(v);
+}
 
 /// A new account code (96 random bits), made on the phone (the server never learns it).
 pub fn new_code() -> String { unlinkable_inference::seed::new_account_code() }
@@ -84,7 +128,7 @@ pub fn reset() {
     if let Ok(mut s) = state().try_lock() {
         *s = None;
     } else {
-        dioxus::core::spawn_forever(async { *state().lock().await = None; });
+        tokio::spawn(async { *state().lock().await = None; });
     }
 }
 
@@ -93,19 +137,24 @@ pub fn forget() {
     store::remove(SEED_FILE);
     store::remove(STATE_FILE);
     store::remove(KIND_FILE);
+    set_seed_cache(None);
+    set_kind_cache(None);
     if let Ok(mut s) = state().try_lock() {
         *s = None;
+    } else {
+        tokio::spawn(async { *state().lock().await = None; });
     }
 }
 
 /// Saved after every call (atomically: it holds money). A crash between saves loses nothing either:
 /// `Manager::start` brings back whatever it missed.
-fn save(m: &Manager) {
-    store::save_bytes(STATE_FILE, m.state().as_bytes());
+async fn save_async(m: &Manager) {
+    let bytes = m.state().into_bytes();
+    let _ = tokio::task::spawn_blocking(move || store::save_bytes(STATE_FILE, &bytes)).await;
 }
 
 pub(crate) fn seed() -> Option<[u8; 32]> {
-    let hex: String = store::load::<Option<String>>(SEED_FILE)?;
+    let hex = cached_seed()?;
     let seed: Vec<u8> = (0..hex.len()).step_by(2).filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
     seed.try_into().ok()
 }
@@ -119,8 +168,11 @@ const GIVE_BACK_UNDER: f64 = 1.0;
 /// $2 ahead, privately.
 async fn start() -> Result<Manager, String> {
     let seed = seed().ok_or("no seed")?;
-    let saved = store::load::<Option<serde_json::Value>>(STATE_FILE).map(|v| v.to_string());
-    let account = api::get("/get_user_balance").await.unwrap_or(serde_json::Value::Null);
+    let saved = tokio::task::spawn_blocking(|| store::load::<Option<Value>>(STATE_FILE).map(|v| v.to_string()))
+        .await
+        .ok()
+        .flatten();
+    let account = api::get("/get_user_balance").await.unwrap_or(Value::Null);
     let api_user = account["api_user"].as_bool().unwrap_or(false);
     let mut m = Manager::connect(&api::base(), Seed(seed), saved.as_deref()).await.map_err(|e| format!("{e:#}"))?;
     m.api_key = api::post("/tokens", json!({})).await.ok().and_then(|v| v["token"].as_str().map(str::to_string));
@@ -133,7 +185,7 @@ async fn start() -> Result<Manager, String> {
     if api_user && account["balance"].as_f64().is_some_and(|b| b < GIVE_BACK_UNDER) {
         give_back(&mut m).await;
     }
-    save(&m);
+    save_async(&m).await;
     Ok(m)
 }
 
@@ -158,16 +210,20 @@ async fn give_back(m: &mut Manager) {
 /// The app opened, or Account was shown: an account whose API keys are in use and whose balance
 /// is under $1 gets this phone's wallet money back (`start`). True when the wallet was started
 /// for it, so the caller reads the balance again.
-pub async fn give_back_if_needed(account: &serde_json::Value) -> bool {
+pub async fn give_back_if_needed(account: &Value) -> bool {
     if !account["api_user"].as_bool().unwrap_or(false) || !account["balance"].as_f64().is_some_and(|b| b < GIVE_BACK_UNDER) {
         return false;
     }
-    // A wallet already running gave back when it started.
-    let running = state().lock().await.is_some();
-    if running || spending().await["prepaid_millicents"].as_i64().unwrap_or(0) < 1_000 {
-        return false;
-    }
-    ready().await.is_some()
+    on_worker(async {
+        // A wallet already running gave back when it started.
+        let running = state().lock().await.is_some();
+        if running || spending().await["prepaid_millicents"].as_i64().unwrap_or(0) < 1_000 {
+            return false;
+        }
+        ready().await.is_some()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn ready() -> Option<tokio::sync::MutexGuard<'static, Option<Manager>>> {
@@ -192,8 +248,13 @@ pub async fn reply_secret(reply: &str) -> Result<Option<String>, String> {
     if !on() || !api::has_session() {
         return Ok(None);
     }
-    let mut g = ready().await.ok_or(NOT_STARTED)?;
-    Ok(g.as_mut().ok_or(NOT_STARTED)?.reply(reply))
+    let reply = reply.to_string();
+    on_worker(async move {
+        let mut g = ready().await.ok_or(NOT_STARTED)?;
+        Ok(g.as_mut().ok_or(NOT_STARTED)?.reply(&reply))
+    })
+    .await
+    .unwrap_or_else(|| Err(NOT_STARTED.to_string()))
 }
 
 pub const NOT_STARTED: &str = "A private session could not be started, so nothing was sent. Check your connection and try again.";
@@ -232,16 +293,25 @@ pub async fn secret_for_until(chat: Option<&str>, stop: &(dyn Fn() -> bool + Syn
 /// What the account said when it last refused to fill the wallet, when that was a plan's weekly
 /// or 5-hour limit used up (and when it starts over).
 async fn limit_note() -> Option<String> {
-    let g = state().lock().await;
-    g.as_ref()?.account_note().filter(|n| n.contains("usage is used up")).map(String::from)
+    on_worker(async {
+        let g = state().lock().await;
+        g.as_ref()?.account_note().filter(|n| n.contains("usage is used up")).map(String::from)
+    })
+    .await
+    .flatten()
 }
 
 /// When the manager says a chat waits for the wallet (set to wait instead of funding at once):
 /// show it, keep its clock running until the chat may go on. False: nothing to wait for (the
 /// account had nothing at the last contact) or `stop()` ended the wait.
 async fn hold(stop: &(dyn Fn() -> bool + Sync)) -> bool {
-    let at = |m: &Manager| m.refilling();
-    let Some(mut when) = ready().await.and_then(|g| (*g).as_ref().and_then(at)) else { return false };
+    let Some(mut when) = on_worker(async {
+        ready().await.and_then(|g| (*g).as_ref().and_then(Manager::refilling))
+    })
+    .await
+    .flatten() else {
+        return false;
+    };
     REFILL_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // Cleared only once the last waiting chat leaves, Stop included.
     struct Shown;
@@ -277,13 +347,17 @@ async fn hold(stop: &(dyn Fn() -> bool + Sync)) -> bool {
         if stop() {
             return false;
         }
-        let Some(mut g) = ready().await else { break };
-        let Some(m) = g.as_mut() else { break };
-        m.tick().await;
-        save(m);
-        match m.refilling() {
-            Some(w) => when = w,
-            None => break,
+        match on_worker(async {
+            let mut g = ready().await?;
+            let m = g.as_mut()?;
+            m.tick().await;
+            save_async(m).await;
+            Some(m.refilling())
+        })
+        .await
+        .flatten() {
+            Some(Some(w)) => when = w,
+            Some(None) | None => break,
         }
     }
     true
@@ -292,12 +366,15 @@ async fn hold(stop: &(dyn Fn() -> bool + Sync)) -> bool {
 /// Money was added to the account, or its plan changed, here (a moment of the account's own):
 /// the wallet asks it now.
 pub async fn money_added() {
-    if let Some(mut g) = ready().await
-        && let Some(m) = g.as_mut()
-    {
-        m.money_added().await;
-        save(m);
-    }
+    let _ = on_worker(async {
+        if let Some(mut g) = ready().await
+            && let Some(m) = g.as_mut()
+        {
+            m.money_added().await;
+            save_async(m).await;
+        }
+    })
+    .await;
 }
 
 async fn open(chat: Option<&str>) -> Result<Option<String>, String> {
@@ -315,11 +392,16 @@ pub async fn secret_for_quiet(chat_id: &str) -> Result<Option<String>, String> {
 }
 
 async fn open_for(chat: &str) -> Result<Option<String>, String> {
-    let mut g = ready().await.ok_or(NOT_STARTED)?;
-    let m = g.as_mut().ok_or(NOT_STARTED)?;
-    let s = m.session(chat).await.ok();
-    save(m);
-    Ok(s)
+    let chat = chat.to_string();
+    on_worker(async move {
+        let mut g = ready().await.ok_or(NOT_STARTED)?;
+        let m = g.as_mut().ok_or(NOT_STARTED)?;
+        let s = m.session(&chat).await.ok();
+        save_async(m).await;
+        Ok(s)
+    })
+    .await
+    .unwrap_or_else(|| Err(NOT_STARTED.to_string()))
 }
 
 /// What to say when a request was refused for want of money, with nothing more to add: the
@@ -350,14 +432,19 @@ pub async fn ran_out_until(secret: &str, attempt: u32, stop: &(dyn Fn() -> bool 
 }
 
 async fn add(secret: &str, attempt: u32) -> bool {
-    if let Some(mut g) = ready().await
-        && let Some(m) = g.as_mut()
-    {
-        let added = m.ran_out(secret, attempt).await.is_ok();
-        save(m);
-        return added;
-    }
-    false
+    let secret = secret.to_string();
+    on_worker(async move {
+        if let Some(mut g) = ready().await
+            && let Some(m) = g.as_mut()
+        {
+            let added = m.ran_out(&secret, attempt).await.is_ok();
+            save_async(m).await;
+            return added;
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The server asked this chat's session for a pass (a 403 with `x-pass-required: <label>`):
@@ -369,56 +456,78 @@ pub async fn needs_pass_until(secret: &str, label: &str, stop: &(dyn Fn() -> boo
         if stop() {
             return false;
         }
-        let Some(mut g) = ready().await else { return false };
-        let Some(m) = g.as_mut() else { return false };
-        let answer = m.needs_pass(secret, label).await;
-        save(m);
-        drop(g);
+        let s = secret.to_string();
+        let l = label.to_string();
+        let answer = on_worker(async move {
+            let mut g = ready().await?;
+            let m = g.as_mut()?;
+            let res = m.needs_pass(&s, &l).await.map_err(|_| ());
+            save_async(m).await;
+            Some(res)
+        })
+        .await
+        .flatten();
         match answer {
-            Ok(retry) => return retry,
+            Some(Ok(retry)) => return retry,
             // The account gets that label and the stock ran out, and the manager waits for it.
-            Err(_) if hold(stop).await => continue,
-            Err(_) => return false,
+            Some(Err(())) if hold(stop).await => continue,
+            _ => return false,
         }
     }
 }
 
 /// The server no longer takes this session (401): the chat gets a new one next time.
 pub async fn expired(secret: &str) {
-    if let Some(mut g) = ready().await
-        && let Some(m) = g.as_mut()
-    {
-        m.expired(secret);
-        save(m);
-    }
+    let secret = secret.to_string();
+    let _ = on_worker(async move {
+        if let Some(mut g) = ready().await
+            && let Some(m) = g.as_mut()
+        {
+            m.expired(&secret);
+            save_async(m).await;
+        }
+    })
+    .await;
 }
 
 pub async fn note_reply(id: &str, secret: &str) {
-    if let Some(mut g) = ready().await
-        && let Some(m) = g.as_mut()
-    {
-        m.note_reply(id, secret);
-        save(m);
-    }
+    let id = id.to_string();
+    let secret = secret.to_string();
+    let _ = on_worker(async move {
+        if let Some(mut g) = ready().await
+            && let Some(m) = g.as_mut()
+        {
+            m.note_reply(&id, &secret);
+            save_async(m).await;
+        }
+    })
+    .await;
 }
 
 /// Every 30 s while the app runs: close quiet chats' sessions for their change, top up.
 pub async fn tick() {
-    if let Some(mut g) = ready().await
-        && let Some(m) = g.as_mut()
-    {
-        m.tick().await;
-        save(m);
-    }
+    let _ = on_worker(async {
+        if let Some(mut g) = ready().await
+            && let Some(m) = g.as_mut()
+        {
+            m.tick().await;
+            save_async(m).await;
+        }
+    })
+    .await;
 }
 
 /// A reply in `chat` said it cost this much (dollars): what its session still holds, as far as
 /// this phone knows.
 pub async fn note_cost_for(chat: &str, usd: f64) {
-    if let Some(m) = state().lock().await.as_mut() {
-        m.note_cost(chat, (usd * 100_000.0).round() as i64);
-        save(m);
-    }
+    let chat = chat.to_string();
+    let _ = on_worker(async move {
+        if let Some(m) = state().lock().await.as_mut() {
+            m.note_cost(&chat, (usd * 100_000.0).round() as i64);
+            save_async(m).await;
+        }
+    })
+    .await;
 }
 
 /// What this phone's wallet holds and has spent, from what the phone keeps (no request names a
@@ -429,38 +538,42 @@ pub async fn spending() -> Value {
     if !on() || !api::has_session() {
         return Value::Null;
     }
-    let g = state().lock().await;
-    let s = match g.as_ref() {
-        Some(m) => m.spending().await,
-        None => {
-            drop(g);
-            return tokio::task::spawn_blocking(|| {
-                let saved = store::load::<Option<Value>>(STATE_FILE)?;
-                let w = saved.get("wallet").filter(|v| !v.is_null())?;
-                let w_json = match w {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let wallet = unlinkable_inference::Wallet::from_json(&w_json).ok()?;
-                let mut spent = wallet.spending().to_vec();
-                let mut prepaid_millicents = wallet.balance_millicents(unlinkable_inference::Family::Paid);
-                for open in wallet.sessions() {
-                    prepaid_millicents += open.left_millicents();
-                    let used = open.funded_millicents - open.left_millicents();
-                    if used > 0 {
-                        spent.push(unlinkable_inference::Spend {
-                            at: open.used_at.max(open.opened_at),
-                            millicents: used,
-                        });
+    on_worker(async {
+        let g = state().lock().await;
+        let s = match g.as_ref() {
+            Some(m) => m.spending().await,
+            None => {
+                drop(g);
+                return tokio::task::spawn_blocking(|| {
+                    let saved = store::load::<Option<Value>>(STATE_FILE)?;
+                    let w = saved.get("wallet").filter(|v| !v.is_null())?;
+                    let w_json = match w {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let wallet = unlinkable_inference::Wallet::from_json(&w_json).ok()?;
+                    let mut spent = wallet.spending().to_vec();
+                    let mut prepaid_millicents = wallet.balance_millicents(unlinkable_inference::Family::Paid);
+                    for open in wallet.sessions() {
+                        prepaid_millicents += open.left_millicents();
+                        let used = open.funded_millicents - open.left_millicents();
+                        if used > 0 {
+                            spent.push(unlinkable_inference::Spend {
+                                at: open.used_at.max(open.opened_at),
+                                millicents: used,
+                            });
+                        }
                     }
-                }
-                Some(json!({ "spent": spent, "prepaid_millicents": prepaid_millicents }))
-            })
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(Value::Null);
-        }
-    };
-    serde_json::to_value(s).unwrap_or(Value::Null)
+                    Some(json!({ "spent": spent, "prepaid_millicents": prepaid_millicents }))
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null);
+            }
+        };
+        serde_json::to_value(s).unwrap_or(Value::Null)
+    })
+    .await
+    .unwrap_or(Value::Null)
 }

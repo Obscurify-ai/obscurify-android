@@ -4,6 +4,7 @@
 // Run:
 //   node e2e/desktop-first-click.mjs
 import { createServer } from 'node:http';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
@@ -34,6 +35,31 @@ const uncensored = Array.from({ length: 50 }, (_, i) => { const n = i * 2 + 2; r
 const hits = new Map();
 const record = (p) => hits.set(p, (hits.get(p) || 0) + 1);
 let sawGzipOnModels = false;
+let issuedHitAt = 0;
+
+// Real 2048-bit RSA keyset so private::tick() -> Manager::start() -> restore() executes 90 real RSA blind ops.
+const { publicKey: rsaPubDer } = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: 'spki', format: 'der' },
+});
+const rsaKeyId = createHash('sha256').update(rsaPubDer).digest('hex').slice(0, 16);
+const rsaPubB64u = rsaPubDer.toString('base64url');
+const issuedRecords = Array.from({ length: 15 }, (_, i) => ({
+  kind: 'withdraw',
+  nonce: `nonce-${i}`,
+  created: 1700000000 + i,
+  request: {
+    amount_cents: 60,
+    nonce: `nonce-${i}`,
+    blanks: Array.from({ length: 6 }, () => ({
+      denomination_cents: 10,
+      key_id: rsaKeyId,
+      blinded_message: 'AAAA',
+      dust: false,
+    })),
+  },
+  answer: { change_cents: 0, dust_millicents: 0, family: 'paid', signed: [] },
+}));
 
 const server = createServer((req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -99,8 +125,22 @@ const server = createServer((req, res) => {
     periods: [{ date: '2026-12-24', spent: '1.25', added: '0.00', requests: 3, from: '2026-12-24T00:00:00Z', to: '2026-12-25T00:00:00Z' }],
     has_more: false,
   });
+  if (path === '/tokens') return json({ token: 'mock-api-key' });
+  if (path === '/u/keys') {
+    return json({
+      scheme: 'RSABSSA-SHA384-PSS-Deterministic',
+      paid: [{ denomination_cents: 10, key_id: rsaKeyId, public_key_der: rsaPubB64u }],
+      promo: [],
+    });
+  }
+  if (path === '/u/issued') {
+    issuedHitAt = Date.now();
+    return json(issuedRecords);
+  }
+  if (path === '/u/sessions/unclaimed') return json([]);
+  if (path === '/u/spent') return json({ hashes: [] });
   if (path === '/snapshot') {
-    return json({ hits: Object.fromEntries(hits), sawGzipOnModels });
+    return json({ hits: Object.fromEntries(hits), sawGzipOnModels, issuedHitAt });
   }
   return json({ ok: true });
 });
@@ -354,6 +394,69 @@ run();
 
   const code2 = await runApp(warmCode, 'warm-start');
   if (code2 !== 0) throw new Error(`warm-start exited ${code2}`);
+
+  // Run 3: Real RSA-2048 blind-voucher restore concurrency — UI taps stay responsive (<100ms) while
+  // private::tick() executes 90 real RSA-2048 blind ops on tokio-rt-worker instead of Thread-2.
+  issuedHitAt = 0;
+  writeFileSync(join(dataDir, 'unlinkable-seed.json'), JSON.stringify('01'.repeat(32)));
+  writeFileSync(join(dataDir, 'account-kind.json'), JSON.stringify('code'));
+  const rsaCode = `
+${commonHelpers}
+async function run() {
+  try {
+    await until(() => $('#composer') && $('.bar .icon') && $('.title.model') && $('button.plus'), 15000, 'rsa chat composer');
+    // Wait until Root's 5s startup private::tick() hits /u/issued and starts the 90 RSA-2048 blind ops.
+    await until(async () => {
+      const s = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+      return (s.hits['/u/issued'] || 0) >= 1;
+    }, 15000, '/u/issued hit');
+    await sleep(30);
+
+    const tPlus = performance.now();
+    $('button.plus').click();
+    await until(() => $('.plus-menu.open'), 2000, '+ menu during RSA');
+    await twoRaf();
+    const plusMs = Math.round(performance.now() - tPlus);
+    ok(plusMs < 100, 'during 90 RSA blind ops, + menu painted in ' + plusMs + 'ms (<100ms)');
+    $('button.plus').click();
+
+    const tDrawer = performance.now();
+    $('.bar .icon').click();
+    await until(() => $$('.drawer .item').length === 60, 2000, 'Drawer during RSA');
+    await twoRaf();
+    const drawerMs = Math.round(performance.now() - tDrawer);
+    ok(drawerMs < 150, 'during 90 RSA blind ops, 60-item Drawer painted in ' + drawerMs + 'ms (<150ms)');
+
+    const tBack = performance.now();
+    $('.veil').click();
+    await until(() => !$('div.drawer'), 2000, 'Drawer Back during RSA');
+    await twoRaf();
+    const backMs = Math.round(performance.now() - tBack);
+    ok(backMs < 100, 'during 90 RSA blind ops, Drawer Back closed in ' + backMs + 'ms (<100ms)');
+
+    const tModels = performance.now();
+    $('.title.model').click();
+    await until(() => $$('.pick').length === 400, 2000, 'Models during RSA');
+    await twoRaf();
+    const modelsMs = Math.round(performance.now() - tModels);
+    ok(modelsMs < 120, 'during 90 RSA blind ops, 400-row Model picker painted in ' + modelsMs + 'ms (<120ms)');
+
+    const tMBack = performance.now();
+    $('.drawer .bar .icon').click();
+    await until(() => !$('div.drawer'), 2000, 'Models Back during RSA');
+    await twoRaf();
+    const mBackMs = Math.round(performance.now() - tMBack);
+    ok(mBackMs < 100, 'during 90 RSA blind ops, Model picker Back closed in ' + mBackMs + 'ms (<100ms)');
+  } catch (e) {
+    failures++;
+    log('FAILED - ' + (e && e.message || e) + ' ' + (e && e.stack || ''));
+  }
+  dioxus.send({ done: failures === 0 });
+}
+run();
+`;
+  const code3 = await runApp(rsaCode, 'rsa-restore');
+  if (code3 !== 0) throw new Error(`rsa-restore exited ${code3}`);
   console.log('PASSED desktop-first-click');
 } finally {
   server.close();

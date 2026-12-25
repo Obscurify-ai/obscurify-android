@@ -2,7 +2,7 @@
 :root { --g: #00d97e; --g2: #00ff9d; --t: #e6e6e6; --m: #8a8a8a; --l: #1c1c1c; --e: #ff5454; }
 * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
 html, body { height: 100%; background: #000; color: var(--t); color-scheme: dark; overflow: hidden;
-  font: 16px/1.5 -apple-system, Roboto, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  font: 16px/1.5 -apple-system, Roboto, system-ui, sans-serif; -webkit-font-smoothing: antialiased; touch-action: manipulation; }
 #main { height: 100%; }
 button, input, textarea, select { font: inherit; color: inherit; background: #000; border: 1px solid var(--l); border-radius: 8px; outline: none; }
 input:focus, textarea:focus, select:focus { border-color: var(--g); }

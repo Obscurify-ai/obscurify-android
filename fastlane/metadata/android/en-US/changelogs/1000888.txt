@@ -1,0 +1,1 @@
+Run background wallet and chat-sync work off the UI thread, remove touch delay on the model menu, and reuse pre-built model picker rows for instant menu opening.

@@ -122,17 +122,97 @@ impl Drop for BatchGuard {
     }
 }
 
-fn flush_batch(mut app: App) {
-    if STATE_DIRTY.swap(false, Ordering::Relaxed) {
-        let g = state_slot().lock().unwrap();
-        if let Some(ref s) = *g {
-            store::save(STATE, s);
-        }
+fn file_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn off_cache() -> &'static Mutex<Option<bool>> {
+    static C: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn plan_off_cache() -> &'static Mutex<Option<bool>> {
+    static C: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn sync_seed_cache() -> &'static Mutex<Option<Option<String>>> {
+    static C: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn load_off() -> bool {
+    let mut g = off_cache().lock().unwrap();
+    if let Some(v) = *g {
+        return v;
     }
-    if CHATS_DIRTY.swap(false, Ordering::Relaxed) {
+    let v = store::load::<bool>(OFF);
+    *g = Some(v);
+    v
+}
+
+fn set_off(v: bool) {
+    if v {
+        store::save(OFF, &true);
+    } else {
+        store::remove(OFF);
+    }
+    *off_cache().lock().unwrap() = Some(v);
+}
+
+fn load_plan_off() -> bool {
+    let mut g = plan_off_cache().lock().unwrap();
+    if let Some(v) = *g {
+        return v;
+    }
+    let v = store::load::<bool>(PLAN_OFF);
+    *g = Some(v);
+    v
+}
+
+fn set_plan_off(v: bool) {
+    store::save(PLAN_OFF, &v);
+    *plan_off_cache().lock().unwrap() = Some(v);
+}
+
+fn cached_sync_seed() -> Option<String> {
+    let mut g = sync_seed_cache().lock().unwrap();
+    if let Some(ref v) = *g {
+        return v.clone();
+    }
+    let v = store::load::<Option<String>>(SEED);
+    *g = Some(v.clone());
+    v
+}
+
+fn set_sync_seed_cache(v: Option<String>) {
+    *sync_seed_cache().lock().unwrap() = Some(v);
+}
+
+fn flush_batch(mut app: App) {
+    let state_snap = if STATE_DIRTY.swap(false, Ordering::Relaxed) {
+        state_slot().lock().unwrap().clone()
+    } else {
+        None
+    };
+    let chats_snap = if CHATS_DIRTY.swap(false, Ordering::Relaxed) {
         let mut list = app.convs.write();
         list.sort_by_key(|m| std::cmp::Reverse(m.updated));
-        store::save("chats.json", &*list);
+        Some(list.clone())
+    } else {
+        None
+    };
+    if state_snap.is_some() || chats_snap.is_some() {
+        drop(tokio::task::spawn_blocking(move || {
+            let _g = file_lock().lock().unwrap();
+            if let Some(ref s) = state_snap {
+                store::save(STATE, s);
+            }
+            if let Some(ref list) = chats_snap {
+                store::save("chats.json", list);
+            }
+        }));
     }
 }
 
@@ -164,8 +244,7 @@ static FULL: AtomicBool = AtomicBool::new(false);
 static BACKOFF_UNTIL: AtomicI64 = AtomicI64::new(0);
 
 fn seed() -> Option<[u8; 32]> {
-    let hex: Option<String> = store::load(SEED);
-    match hex {
+    match cached_sync_seed() {
         Some(h) => unhex(&h),
         None => crate::private::seed(),
     }
@@ -177,14 +256,14 @@ pub fn available() -> bool { crate::private::has_code() && seed().is_some() }
 /// Bumped when the account switches to words (Account), so the switch shows it.
 pub static REFRESH: GlobalSignal<u32> = Signal::global(|| 0);
 /// Switched on here, whether or not the plan has sync now.
-fn enabled() -> bool { available() && !store::load::<bool>(OFF) }
+fn enabled() -> bool { available() && !load_off() }
 /// The account's plan leaves sync out (`chat_sync` in `/account_tier`). Sync pauses: chats stay on
 /// the phone, the synced copy stays as it is, and it carries on with a plan that has it.
 const PLAN_OFF: &str = "sync-plan-off.json";
-pub fn plan_off() -> bool { store::load::<bool>(PLAN_OFF) }
+pub fn plan_off() -> bool { load_plan_off() }
 pub fn note_plan(tier: &Value) {
     let off = tier["chat_sync"].as_bool() == Some(false);
-    if off != plan_off() { store::save(PLAN_OFF, &off); *REFRESH.write() += 1; }
+    if off != plan_off() { set_plan_off(off); *REFRESH.write() += 1; }
 }
 pub fn on() -> bool { enabled() && !plan_off() }
 pub fn full() -> bool { FULL.load(Ordering::Relaxed) }
@@ -496,9 +575,19 @@ async fn upload_image(k: &Keys, h: &str, data: &str) -> bool {
     if with_state(|s| s.atts.contains_key(h)) {
         return true;
     }
-    let _ = std::fs::write(store::dir().join(att_file(h)), data);
     let id = record_id(k, &format!("att:{h}"));
-    let blob = seal(k, &id, &json!({ "v": 1, "k": "att", "h": h, "data": data }));
+    let k_bg = k.clone();
+    let id_bg = id.clone();
+    let h_bg = h.to_string();
+    let data_bg = data.to_string();
+    let Ok(blob) = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::write(store::dir().join(att_file(&h_bg)), &data_bg);
+        seal(&k_bg, &id_bg, &json!({ "v": 1, "k": "att", "h": h_bg, "data": data_bg }))
+    })
+    .await
+    else {
+        return false;
+    };
     if blob.len() > MAX_RECORD {
         return true; // too big to sync: other devices see it missing
     }
@@ -821,11 +910,31 @@ async fn push_conv(app: App, k: &Keys, id: &str) -> Pushed {
     if !rec.dirty {
         return Pushed::Done;
     }
-    let here = local(&app, id);
+    let (exists, updated) = match app.convs.peek().iter().find(|m| m.id == id) {
+        Some(m) => (true, m.updated),
+        None => (false, store::now()),
+    };
+    let id_bg = id.to_string();
+    let loaded = if exists && !rec.deleted {
+        tokio::task::spawn_blocking(move || {
+            let c: Conv = store::load(&format!("chat-{id_bg}.json"));
+            if c.id.is_empty() {
+                return None;
+            }
+            let web = conv_to_web(&c, updated);
+            let (split, atts) = split_images(&web);
+            Some((web, split, atts))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let mut hashes = vec![];
-    let env = match &here {
-        Some(conv) if !rec.deleted => {
-            let (conv, atts) = split_images(conv);
+    let here_fields = loaded.as_ref().map(|(web, _, _)| fields_of(web));
+    let env = match loaded {
+        Some((_, conv, atts)) if !rec.deleted => {
             for (h, data) in &atts {
                 if !upload_image(k, h, data).await { return Pushed::Failed }
             }
@@ -865,7 +974,7 @@ async fn push_conv(app: App, k: &Keys, id: &str) -> Pushed {
                 with_state(|s| s.convs.insert(id.into(), Rec { rev, deleted: true, ..Default::default() }));
                 drop_images(k, old).await;
             } else {
-                let base = here.as_ref().map(fields_of);
+                let base = here_fields;
                 let keep = hashes.clone();
                 with_state(|s| {
                     let r = s.convs.entry(id.into()).or_default();
@@ -897,7 +1006,12 @@ async fn push_prefs(app: App, k: &Keys) {
     let mut out = prefs.as_ref().map(|p| p.last.clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     out["favorites"] = fav;
     let rid = record_id(k, "prefs");
-    let blob = seal(k, &rid, &json!({ "v": 1, "k": "prefs", "prefs": out }));
+    let k_bg = k.clone();
+    let rid_bg = rid.clone();
+    let out_bg = out.clone();
+    let Ok(blob) = tokio::task::spawn_blocking(move || seal(&k_bg, &rid_bg, &json!({ "v": 1, "k": "prefs", "prefs": out_bg }))).await else {
+        return;
+    };
     match call(k, "PUT", &format!("/records/{rid}"), Some(prefs.as_ref().map_or(0, |p| p.rev)), Some(blob)).await {
         Got::Ok(v) => {
             if made_here(k, &v).await {
@@ -941,7 +1055,7 @@ fn clear() {
 
 /// The synced copy is gone (turned off on another device): stop here too, keep the chats.
 fn turned_off_elsewhere() {
-    store::save(OFF, &true);
+    set_off(true);
     store::remove(JOINED);
     clear();
 }
@@ -1028,7 +1142,7 @@ pub fn answer_join(app: App, combine: bool) {
         }
         bg_run(async move { tick(app).await });
     } else {
-        store::save(OFF, &true); // here only: the synced copy stays
+        set_off(true); // here only: the synced copy stays
     }
 }
 
@@ -1157,7 +1271,7 @@ async fn delete_remote() -> bool {
 pub async fn set_on(app: App, v: bool, everywhere: bool) -> bool {
     *JOIN_ASK.write() = None;
     if v {
-        store::remove(OFF);
+        set_off(false);
         if let Some(k) = keys() {
             agree(&k);
         }
@@ -1167,7 +1281,7 @@ pub async fn set_on(app: App, v: bool, everywhere: bool) -> bool {
         return true;
     }
     let was_joined = joined();
-    store::save(OFF, &true);
+    set_off(true);
     while BUSY.load(Ordering::SeqCst) {
         crate::sleep(50).await;
     }
@@ -1195,14 +1309,18 @@ pub async fn wipe() {
 }
 
 /// The account was deleted (its synced copy with it): the next account here starts with sync on.
-pub fn reset_switch() { store::remove(OFF) }
+pub fn reset_switch() { set_off(false) }
 
 /// Signing out: this phone's chats go (chat.rs), the synced copy stays for the next sign-in.
 /// Signing in: the key a switch here moved sync to goes (the sign-in's own seed is used).
-pub fn forget_moved_key() { store::remove(SEED) }
+pub fn forget_moved_key() {
+    store::remove(SEED);
+    set_sync_seed_cache(None);
+}
 pub fn forget() {
     clear();
     store::remove(SEED);
+    set_sync_seed_cache(None);
     store::remove(JOINED);
     *JOIN_ASK.write() = None;
 }
@@ -1225,7 +1343,9 @@ pub async fn move_to(app: App, new_seed: [u8; 32]) {
     let fresh = keys_of(new_seed);
     with_state(|s| s.owner = fresh.owner.clone());
     if was_joined { agree(&fresh) } else { store::remove(JOINED) }
-    store::save(SEED, &Some(hex(&new_seed)));
+    let h = hex(&new_seed);
+    store::save(SEED, &Some(h.clone()));
+    set_sync_seed_cache(Some(h));
     if was_on {
         tick(app).await;
     }

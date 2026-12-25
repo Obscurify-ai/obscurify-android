@@ -377,24 +377,46 @@ const obsRenderCats = (drawer, state, catalog, query) => {
   }
   catsEl.replaceChildren(frag);
 };
+const obsRowCache = new Map();
+let obsRowCacheRev = -1;
+let obsWarmGen = 0;
+const obsApplyModelRowState = (row, m, opts) => {
+  const { selected, fav, needs, lockText, gone, newChats, strings } = opts;
+  const cls = 'pick row' + (selected ? ' on' : '') + ((needs || gone || !m.available) ? ' locked' : '');
+  if (row.className !== cls) row.className = cls;
+  if (gone || !m.available) {
+    if (row.getAttribute('aria-disabled') !== 'true') row.setAttribute('aria-disabled', 'true');
+  } else if (row.hasAttribute('aria-disabled')) {
+    row.removeAttribute('aria-disabled');
+  }
+  const titleText = m.name + (!gone && !m.available ? strings.unavailable : '');
+  if (row._titleText !== titleText || row._newChats !== Boolean(newChats)) {
+    row._titleText = titleText;
+    row._newChats = Boolean(newChats);
+    row._title.textContent = titleText;
+    if (newChats) {
+      const badge = document.createElement('span');
+      badge.className = 'new-chats';
+      badge.textContent = strings.new_chats;
+      row._title.appendChild(badge);
+    }
+  }
+  const priceText = (needs ? lockText + ' · ' : '') + (gone ? strings.gone : (m.price_label || ''));
+  if (row._price.textContent !== priceText) row._price.textContent = priceText;
+  const starGlyph = fav ? '★' : '☆';
+  if (row._star.textContent !== starGlyph) row._star.textContent = starGlyph;
+  const starColor = fav ? 'var(--g)' : '';
+  if (row._star.style.color !== starColor) row._star.style.color = starColor;
+};
 const obsBuildModelRow = (m, opts) => {
-  const { selected, fav, needs, lockText, gone, sortable, newChats, strings } = opts;
+  const { sortable, strings } = opts;
   const row = document.createElement('div');
-  row.className = 'pick row' + (selected ? ' on' : '') + ((needs || gone || !m.available) ? ' locked' : '');
   row.style.padding = '10px 16px';
-  if (gone || !m.available) row.setAttribute('aria-disabled', 'true');
   row.dataset.modelId = m.id;
   if (sortable) row.dataset.fav = m.id;
   const grow = document.createElement('div');
   grow.className = 'grow';
   const title = document.createElement('div');
-  title.textContent = m.name + (!gone && !m.available ? strings.unavailable : '');
-  if (newChats) {
-    const badge = document.createElement('span');
-    badge.className = 'new-chats';
-    badge.textContent = strings.new_chats;
-    title.appendChild(badge);
-  }
   grow.appendChild(title);
   if (m.provider_label || m.zdr || m.tee) {
     const provDiv = document.createElement('div');
@@ -406,13 +428,10 @@ const obsBuildModelRow = (m, opts) => {
   }
   const priceDiv = document.createElement('div');
   priceDiv.className = 'price';
-  priceDiv.textContent = (needs ? lockText + ' · ' : '') + (gone ? strings.gone : (m.price_label || ''));
   grow.appendChild(priceDiv);
   row.appendChild(grow);
   const star = document.createElement('button');
   star.className = 'bare star';
-  if (fav) star.style.color = 'var(--g)';
-  star.textContent = fav ? '★' : '☆';
   row.appendChild(star);
   if (sortable) {
     const h = document.createElement('button');
@@ -432,7 +451,52 @@ const obsBuildModelRow = (m, opts) => {
     h.appendChild(svg);
     row.appendChild(h);
   }
+  row._title = title;
+  row._titleText = null;
+  row._newChats = null;
+  row._price = priceDiv;
+  row._star = star;
+  obsApplyModelRowState(row, m, { ...opts, strings });
   return row;
+};
+const obsGetModelRow = (m, opts) => {
+  if (opts.sortable || opts.gone) return obsBuildModelRow(m, opts);
+  const rev = window.__obsCatalogRev || 0;
+  if (obsRowCacheRev !== rev) {
+    obsRowCache.clear();
+    obsRowCacheRev = rev;
+  }
+  let row = obsRowCache.get(m.id);
+  if (!row) {
+    row = obsBuildModelRow(m, opts);
+    obsRowCache.set(m.id, row);
+  } else {
+    obsApplyModelRowState(row, m, opts);
+  }
+  return row;
+};
+const obsScheduleRowWarm = (rev) => {
+  const gen = ++obsWarmGen;
+  const catalog = window.__obsCatalog || [];
+  let idx = 0;
+  const defaults = { selected: false, fav: false, needs: null, lockText: '', gone: false, sortable: false, newChats: false, strings: { unavailable: ' (Unavailable)', new_chats: 'New chats', gone: 'No longer offered' } };
+  const step = () => {
+    if (gen !== obsWarmGen || (window.__obsCatalogRev || 0) !== rev) return;
+    if (obsRowCacheRev !== rev) { obsRowCache.clear(); obsRowCacheRev = rev; }
+    const end = Math.min(idx + 80, catalog.length);
+    for (; idx < end; idx++) {
+      const m = catalog[idx];
+      if (m && m.id && !obsRowCache.has(m.id)) {
+        obsRowCache.set(m.id, obsBuildModelRow(m, defaults));
+      }
+    }
+    if (idx < catalog.length) {
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(step, { timeout: 200 });
+      else setTimeout(step, 16);
+    }
+  };
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(step, { timeout: 200 });
+  else setTimeout(step, 16);
 };
 const obsRenderModels = (drawer, force) => {
   if (!drawer || !drawer._state) return;
@@ -536,7 +600,7 @@ const obsRenderModels = (drawer, force) => {
       frag.appendChild(p);
     } else {
       for (const m of usable) {
-        frag.appendChild(obsBuildModelRow(m, { selected: m.id === state.current, fav: fset.has(m.id), needs: null, lockText: '', gone: false, sortable: false, newChats: false, strings }));
+        frag.appendChild(obsGetModelRow(m, { selected: m.id === state.current, fav: fset.has(m.id), needs: null, lockText: '', gone: false, sortable: false, newChats: false, strings }));
       }
       if (locked.length) {
         const h2 = document.createElement('h2');
@@ -544,7 +608,7 @@ const obsRenderModels = (drawer, force) => {
         h2.textContent = state.upgrade_heading || 'Upgrade to use';
         frag.appendChild(h2);
         for (const [m, needs] of locked) {
-          frag.appendChild(obsBuildModelRow(m, { selected: m.id === state.current, fav: fset.has(m.id), needs, lockText: obsLockText(needs, state), gone: false, sortable: false, newChats: false, strings }));
+          frag.appendChild(obsGetModelRow(m, { selected: m.id === state.current, fav: fset.has(m.id), needs, lockText: obsLockText(needs, state), gone: false, sortable: false, newChats: false, strings }));
         }
       }
     }
@@ -568,6 +632,9 @@ const obsSyncModelsDrawer = () => {
 window.obsSetCatalog = (list) => {
   window.__obsCatalog = Array.isArray(list) ? list : [];
   window.__obsCatalogRev = (window.__obsCatalogRev || 0) + 1;
+  obsRowCache.clear();
+  obsRowCacheRev = window.__obsCatalogRev;
+  obsScheduleRowWarm(window.__obsCatalogRev);
   const drawer = document.getElementById('models-drawer');
   if (drawer) {
     obsSyncModelsDrawer();
@@ -673,6 +740,22 @@ document.addEventListener('click', e => {
     dioxus.send({model_star: id});
     return;
   }
+  const chatGrow = e.target.closest('.drawer .item .grow[data-chat-id]');
+  if (chatGrow) {
+    document.querySelectorAll('[data-back="overlay"], .drawer').forEach(d => { d.style.display = 'none'; });
+    const idx = Number(chatGrow.dataset.jumpIdx);
+    dioxus.send({
+      open_chat: {
+        id: chatGrow.dataset.chatId,
+        idx: Number.isFinite(idx) && idx >= 0 ? idx : null,
+        find: chatGrow.dataset.jumpFind || '',
+      },
+    });
+    return;
+  }
+  if (e.target.closest('[data-close-overlay]')) {
+    document.querySelectorAll('[data-back="overlay"], .drawer').forEach(d => { d.style.display = 'none'; });
+  }
   const grow = e.target.closest('.pick .grow');
   if (grow) {
     const row = grow.closest('.pick');
@@ -683,6 +766,12 @@ document.addEventListener('click', e => {
     }
     dioxus.send({model_pick: row.dataset.modelId});
   }
+});
+document.addEventListener('contextmenu', e => {
+  const chatGrow = e.target.closest('.drawer .item .grow[data-chat-id]');
+  if (!chatGrow) return;
+  e.preventDefault();
+  dioxus.send({rename_prompt: chatGrow.dataset.chatId});
 });
 const scheduleSyncDom = () => {
   if (syncRaf) return;
@@ -912,7 +1001,10 @@ impl App {
         js(&format!("window.android ? android.copy({text:?}) : navigator.clipboard.writeText({text:?})"));
         self.say(format!("{what} copied"));
     }
-    fn save_settings(&self) { store::save("settings.json", &*self.settings.peek()) }
+    fn save_settings(&self) {
+        let s = self.settings.peek().clone();
+        drop(tokio::task::spawn_blocking(move || store::save("settings.json", &s)));
+    }
     /// Does the selected model take images? Models the list doesn't name decide for themselves.
     fn takes_images(&self) -> bool {
         let model = self.settings.peek().model.clone();
@@ -1461,7 +1553,32 @@ fn Root() -> Element {
     });
 
     use_effect(move || {
+        use std::hash::{Hash, Hasher};
+        static LAST_CATALOG_SIG: std::sync::Mutex<Option<(usize, u64)>> = std::sync::Mutex::new(None);
         let models = app.models.read().clone();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for m in &models {
+            m.id.hash(&mut hasher);
+            m.name.hash(&mut hasher);
+            m.provider_label.hash(&mut hasher);
+            m.available.hash(&mut hasher);
+            m.zdr.hash(&mut hasher);
+            m.tee.hash(&mut hasher);
+            m.e2ee.hash(&mut hasher);
+            m.free.hash(&mut hasher);
+            m.is_cheap.hash(&mut hasher);
+            m.is_reasoning.hash(&mut hasher);
+            m.is_frontier.hash(&mut hasher);
+            m.is_uncensored.hash(&mut hasher);
+            m.price_label.hash(&mut hasher);
+        }
+        let sig = (models.len(), hasher.finish());
+        if let Ok(mut last) = LAST_CATALOG_SIG.lock() {
+            if *last == Some(sig) {
+                return;
+            }
+            *last = Some(sig);
+        }
         if models.len() > 32 {
             bg(async move {
                 if let Ok(payload) = tokio::task::spawn_blocking(move || chat::serialize_catalog_json(&models)).await {
@@ -1502,6 +1619,12 @@ fn Root() -> Element {
                 chat::toggle_favorite_model(app, id)
             } else if let Some(id) = v["model_pick"].as_str() {
                 chat::pick_model_row(app, id)
+            } else if let Some(id) = v["open_chat"]["id"].as_str() {
+                let idx = v["open_chat"]["idx"].as_u64().map(|n| n as usize);
+                let find = v["open_chat"]["find"].as_str().unwrap_or("");
+                chat::open_chat_from_bridge(app, id, idx, find)
+            } else if let Some(id) = v["rename_prompt"].as_str() {
+                *chat::RENAME_PROMPT.write() = Some(id.to_string())
             } else if let Some(url) = v["link"].as_str() {
                 open_url(url)
             } else if v["back"] == true {

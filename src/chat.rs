@@ -344,6 +344,13 @@ fn save(app: App) {
     save_conv(app, &c, running);
 }
 
+pub static RENAME_PROMPT: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+fn chat_save_lock() -> &'static std::sync::Mutex<()> {
+    static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 pub(crate) fn save_conv(mut app: App, c: &Conv, is_running: bool) {
     if c.temp {
         if app.conv.peek().id != c.id && (!c.messages.is_empty() || is_running) {
@@ -355,13 +362,18 @@ pub(crate) fn save_conv(mut app: App, c: &Conv, is_running: bool) {
         return;
     }
     let now = store::now();
-    store::save(&format!("chat-{}.json", c.id), c);
+    let c_clone = c.clone();
     search_upsert(c, now, app);
     let mut list = app.convs.write();
     list.retain(|m| m.id != c.id);
     list.insert(0, Meta { id: c.id.clone(), title: c.title.clone(), updated: now });
-    store::save("chats.json", &*list);
+    let list_clone = list.clone();
     drop(list);
+    drop(tokio::task::spawn_blocking(move || {
+        let _g = chat_save_lock().lock().unwrap();
+        store::save(&format!("chat-{}.json", c_clone.id), &c_clone);
+        store::save("chats.json", &list_clone);
+    }));
     crate::sync::changed(app, &c.id);
     if !is_running && !app.runs.peek().contains_key(&c.id) {
         maybe_title(app, &c.id);
@@ -1026,25 +1038,40 @@ fn start_new_chat(mut app: App) {
     app.sync_working();
 }
 
-fn open_chat(mut app: App, id: &str, jump: Option<crate::search::Hit>) {
+pub(crate) fn open_chat_from_bridge(mut app: App, id: &str, idx: Option<usize>, find: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = OPEN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    if *app.overlay.peek() != Overlay::None {
+        app.overlay.set(Overlay::None);
+    }
     stash_current_temp(app);
-    let conv = if let Some(t) = app.temp_convs.write().remove(id) {
-        t
-    } else {
-        Conv::load(id)
-    };
-    if !conv.temp || !conv.messages.is_empty() {
-        restore_conv_model(app, &conv);
-    }
-    app.conv.set(conv);
-    app.sync_working();
-    if let Some(h) = &jump {
-        let idx = h.msg_idx.map_or(-1i64, |i| i as i64);
-        let find_js = serde_json::to_string(&h.find).unwrap_or_else(|_| "\"\"".into());
-        if idx >= 0 || !h.find.is_empty() {
-            js(&format!("window.obsJump && obsJump({idx}, {find_js})"));
+    let jump_find = find.to_string();
+    let finish = move |mut app: App, conv: Conv| {
+        if !conv.temp || !conv.messages.is_empty() {
+            restore_conv_model(app, &conv);
         }
+        app.conv.set(conv);
+        app.sync_working();
+        if idx.is_some() || !jump_find.is_empty() {
+            let idx_i64 = idx.map_or(-1i64, |i| i as i64);
+            let find_js = serde_json::to_string(&jump_find).unwrap_or_else(|_| "\"\"".into());
+            js(&format!("window.obsJump && obsJump({idx_i64}, {find_js})"));
+        }
+    };
+    let temp_hit = app.temp_convs.write().remove(id);
+    if let Some(t) = temp_hit {
+        finish(app, t);
+        return;
     }
+    let id = id.to_string();
+    bg(async move {
+        let Ok(conv) = tokio::task::spawn_blocking(move || Conv::load(&id)).await else { return };
+        if OPEN_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        finish(app, conv);
+    });
 }
 
 /// Temp on: a fresh chat that is never saved. Temp off: a fresh, ordinary chat.
@@ -2687,6 +2714,13 @@ fn Drawer() -> Element {
     let mut wiping = use_signal(|| false);
     let mut renaming = use_signal(|| None::<String>);
     let rename_draft = use_signal(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
+    use_effect(move || {
+        let Some(rid) = RENAME_PROMPT.read().clone() else { return };
+        *RENAME_PROMPT.write() = None;
+        let title = app.convs.peek().iter().find(|m| m.id == rid).map(|m| m.title.clone()).unwrap_or_default();
+        *rename_draft.peek().borrow_mut() = title;
+        renaming.set(Some(rid));
+    });
     let current = app.conv.read().id.clone();
     let temp = app.conv.read().temp;
     let encrypted = app.settings.read().encrypted && api::has_session();
@@ -2737,17 +2771,17 @@ fn Drawer() -> Element {
                 div { class: "title", style: "text-align: left; padding-left: 8px",
                     if searching { "{rows.len()} found" } else { {t("Chats")} }
                 }
-                button { class: "bare", onclick: move |_| { new_chat(app); app.overlay.set(Overlay::None) }, {t("New chat")} }
+                button { class: "bare", "data-close-overlay": "1", onclick: move |_| { new_chat(app); app.overlay.set(Overlay::None) }, {t("New chat")} }
             }
             // Quick controls, as on the web (which also has Local; the app has no local models).
             div { class: "quick",
-                button { class: if temp { "q on" } else { "q" }, id: "temp", aria_pressed: "{temp}",
+                button { class: if temp { "q on" } else { "q" }, id: "temp", "data-close-overlay": "1", aria_pressed: "{temp}",
                     onclick: move |_| { toggle_temp(app); app.overlay.set(Overlay::None) },
                     svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round",
                         circle { cx: "12", cy: "12", r: "9", stroke_dasharray: "3 3" } path { d: "M12 7v5l3 2" } }
                     span { {t("Temp")} }
                 }
-                button { class: if encrypted { "q on" } else { "q" }, id: "encrypted", aria_pressed: "{encrypted}",
+                button { class: if encrypted { "q on" } else { "q" }, id: "encrypted", "data-close-overlay": "1", aria_pressed: "{encrypted}",
                     onclick: move |_| { toggle_encrypted(app); app.overlay.set(Overlay::None) },
                     svg { view_box: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
                         rect { x: "5", y: "11", width: "14", height: "10", rx: "2" } path { d: "M8 11V7a4 4 0 0 1 8 0v4" } }
@@ -2846,20 +2880,16 @@ fn Drawer() -> Element {
                 for (m, hit) in rows {
                     {
                         let is_busy = running_ids.contains(&m.id);
+                        let jump_idx = hit.as_ref().and_then(|h| h.msg_idx).map_or(-1i64, |i| i as i64);
+                        let jump_find = hit.as_ref().map(|h| h.find.as_str()).unwrap_or("");
                         rsx! {
                             div { key: "{m.id}", class: if m.id == current { "item on" } else { "item" },
                                 div {
                                     class: "grow",
                                     "data-ctx": "1",
-                                    oncontextmenu: { let id = m.id.clone(); let t = m.title.clone(); move |e| {
-                                        e.prevent_default();
-                                        *rename_draft.peek().borrow_mut() = t.clone();
-                                        renaming.set(Some(id.clone()));
-                                    } },
-                                    onclick: { let id = m.id.clone(); let jump = hit.clone(); move |_| {
-                                        open_chat(app, &id, jump.clone());
-                                        app.overlay.set(Overlay::None)
-                                    } },
+                                    "data-chat-id": "{m.id}",
+                                    "data-jump-idx": "{jump_idx}",
+                                    "data-jump-find": "{jump_find}",
                                     div { class: "item-title", "{m.title}" }
                                     if let Some(ref h) = hit {
                                         if !h.snip.is_empty() {
