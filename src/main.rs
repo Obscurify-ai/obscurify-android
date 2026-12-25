@@ -38,7 +38,7 @@ const CSS: &str = include_str!("../assets/style.css");
 const KATEX_JS: &str = include_str!("../assets/katex/katex.min.js");
 const KATEX_CSS: &str = include_str!("../assets/katex/katex.css");
 
-fn schedule_katex(immediate: bool) {
+fn schedule_katex() {
     let task = tokio::task::spawn_blocking(|| {
         static PAYLOAD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         PAYLOAD.get_or_init(|| {
@@ -52,12 +52,7 @@ fn schedule_katex(immediate: bool) {
     });
     bg(async move {
         if let Ok(code) = task.await {
-            let trigger = if immediate {
-                "window.__obsLoadKatexNow && window.__obsLoadKatexNow();"
-            } else {
-                "if (!window.katex) { const run = () => window.__obsLoadKatexNow && window.__obsLoadKatexNow(); if (typeof requestIdleCallback === 'function') requestIdleCallback(run, {timeout: 1200}); else setTimeout(run, 300); }"
-            };
-            js(&format!("if (!window.__obsLoadKatexNow) {{ {code} }} {trigger}"));
+            js(&format!("if (!window.__obsLoadKatexNow) {{ {code} }} window.__obsLoadKatexNow && window.__obsLoadKatexNow();"));
         }
     });
 }
@@ -106,7 +101,22 @@ document.addEventListener('click', e => {
   e.preventDefault();
   if (/^https?:/.test(a.href) && !a.href.startsWith(location.origin)) dioxus.send({link: a.href});
 }, true);
-window.obsBack = () => { const open = !!document.querySelector('[data-back]'); if (open) dioxus.send({back: true}); return open; };
+const closePlusMenu = () => {
+  document.querySelectorAll('.plus.open, .plus-menu.open, .menu-veil.open').forEach(el => {
+    el.classList.remove('open');
+    if (el.classList.contains('plus')) el.setAttribute('aria-expanded', 'false');
+  });
+};
+const goBack = () => {
+  const open = document.querySelector('[data-back]');
+  if (!open) return false;
+  if (open.dataset.back === 'overlay') {
+    document.querySelectorAll('[data-back="overlay"], .drawer').forEach(el => { el.style.display = 'none'; });
+  }
+  dioxus.send({back: true});
+  return true;
+};
+window.obsBack = goBack;
 window.obsOnline = () => dioxus.send({online: true});
 // Code Mode: messages from the sandbox WebView, relayed by MainActivity.
 window.obsSandbox = (s) => dioxus.send({sandbox: s});
@@ -315,33 +325,364 @@ window.obsJump = (idx, find) => {
   };
   setTimeout(step, 30);
 };
+window.__obsCatalog = [];
+const obsNeedsPlan = (m, access) => {
+  if (!access) return null;
+  if (!access.uncensored && m.is_uncensored) return 'Pro';
+  if (!access.frontier && m.is_frontier) return 'Casual or Pro';
+  return null;
+};
+const obsInCat = (m, k, fset) => {
+  if (k === 'Favorites') return fset.has(m.id);
+  if (k === 'Free') return !!m.free;
+  if (k === 'Cheap') return !!m.is_cheap;
+  if (k === 'Reasoning') return !!m.is_reasoning;
+  if (k === 'Uncensored') return !!m.is_uncensored;
+  if (k === 'Frontier') return !!m.is_frontier;
+  if (k === 'All') return true;
+  return Array.isArray(m.categories) && m.categories.includes(k);
+};
+const obsHasProvider = (m, p) => (Array.isArray(m.providers) && m.providers.length ? m.providers.includes(p) : m.provider_str === p);
+const obsLockText = (plan, state) => (plan === 'Pro' ? state.lock_pro : state.lock_frontier) || ('Needs ' + plan);
+const obsFavOk = (state, catalog) => {
+  const favs = state.favorites || [];
+  if (!state.encrypted) return favs.length > 0;
+  return favs.some(f => catalog.some(m => m.id === f && m.e2ee));
+};
+const obsRenderCats = (drawer, state, catalog, query) => {
+  const catsEl = drawer.querySelector('#models-cats');
+  if (!catsEl) return;
+  const fset = new Set(state.favorites || []);
+  const enc = !!state.encrypted;
+  const c = drawer._cat || 'All';
+  const chips = (state.categories || []).map(([k, label]) => {
+    let any = false, allLocked = true;
+    for (let i = 0; i < catalog.length; i++) {
+      const m = catalog[i];
+      if ((enc && !m.e2ee) || !obsInCat(m, k, fset)) continue;
+      any = true;
+      if (!obsNeedsPlan(m, state.access)) { allLocked = false; break; }
+    }
+    if (!any) return (k === 'Favorites' || k === 'All') ? [k, label, false] : null;
+    return [k, label, allLocked];
+  }).filter(Boolean);
+  chips.sort((a, b) => Number(a[2]) - Number(b[2]));
+  const frag = document.createDocumentFragment();
+  for (const [k, label, locked] of chips) {
+    const btn = document.createElement('button');
+    btn.className = 'chip' + (c === k && !query ? ' on' : '') + (locked ? ' locked' : '');
+    btn.textContent = label;
+    btn.dataset.cat = k;
+    frag.appendChild(btn);
+  }
+  catsEl.replaceChildren(frag);
+};
+const obsBuildModelRow = (m, opts) => {
+  const { selected, fav, needs, lockText, gone, sortable, newChats, strings } = opts;
+  const row = document.createElement('div');
+  row.className = 'pick row' + (selected ? ' on' : '') + ((needs || gone || !m.available) ? ' locked' : '');
+  row.style.padding = '10px 16px';
+  if (gone || !m.available) row.setAttribute('aria-disabled', 'true');
+  row.dataset.modelId = m.id;
+  if (sortable) row.dataset.fav = m.id;
+  const grow = document.createElement('div');
+  grow.className = 'grow';
+  const title = document.createElement('div');
+  title.textContent = m.name + (!gone && !m.available ? strings.unavailable : '');
+  if (newChats) {
+    const badge = document.createElement('span');
+    badge.className = 'new-chats';
+    badge.textContent = strings.new_chats;
+    title.appendChild(badge);
+  }
+  grow.appendChild(title);
+  if (m.provider_label || m.zdr || m.tee) {
+    const provDiv = document.createElement('div');
+    provDiv.className = m.provider_label ? 'provider' : 'provider bare';
+    if (m.provider_label) provDiv.appendChild(document.createTextNode(m.provider_label));
+    if (m.zdr) { const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'ZDR'; provDiv.appendChild(b); }
+    if (m.tee) { const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'TEE'; provDiv.appendChild(b); }
+    grow.appendChild(provDiv);
+  }
+  const priceDiv = document.createElement('div');
+  priceDiv.className = 'price';
+  priceDiv.textContent = (needs ? lockText + ' · ' : '') + (gone ? strings.gone : (m.price_label || ''));
+  grow.appendChild(priceDiv);
+  row.appendChild(grow);
+  const star = document.createElement('button');
+  star.className = 'bare star';
+  if (fav) star.style.color = 'var(--g)';
+  star.textContent = fav ? '★' : '☆';
+  row.appendChild(star);
+  if (sortable) {
+    const h = document.createElement('button');
+    h.className = 'bare handle';
+    h.setAttribute('aria-label', 'Move ' + m.name);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '20');
+    svg.setAttribute('height', '20');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M4 9h16M4 15h16');
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '2');
+    path.setAttribute('stroke-linecap', 'round');
+    svg.appendChild(path);
+    h.appendChild(svg);
+    row.appendChild(h);
+  }
+  return row;
+};
+const obsRenderModels = (drawer, force) => {
+  if (!drawer || !drawer._state) return;
+  const state = drawer._state;
+  const catalog = window.__obsCatalog || [];
+  const searchEl = drawer.querySelector('#models-search');
+  const query = (searchEl ? searchEl.value : '').trim().toLowerCase();
+  const c = drawer._cat || 'All';
+  const key = JSON.stringify([c, drawer._prov || '', query, state.current, state.favorites, state.encrypted, state.access, state.lock_pro, state.lock_frontier, state.first_fav, state.loading, state.upgrade_heading, window.__obsCatalogRev || 0]);
+  if (!force && drawer._renderKey === key) return;
+  drawer._renderKey = key;
+
+  const favs = state.favorites || [];
+  const fset = new Set(favs);
+  const enc = !!state.encrypted;
+  const words = query ? query.split(/\s+/) : [];
+  const strings = state.strings || { unavailable: ' (Unavailable)', new_chats: 'New chats', gone: 'No longer offered', empty_favs: 'Star models to keep them here.', empty_models: 'No models', loading_models: 'Loading…' };
+  obsRenderCats(drawer, state, catalog, query);
+
+  const shown = catalog.filter(m => {
+    if (enc && !m.e2ee) return false;
+    if (!query && !obsInCat(m, c, fset)) return false;
+    if (query) {
+      const hay = m.search_lower || ((m.name + ' ' + m.id).toLowerCase());
+      for (let i = 0; i < words.length; i++) if (!hay.includes(words[i])) return false;
+    }
+    return true;
+  });
+  const provSet = new Set();
+  for (const m of shown) {
+    if (Array.isArray(m.providers) && m.providers.length) {
+      for (const p of m.providers) if (p) provSet.add(p);
+    } else if (m.provider_str) provSet.add(m.provider_str);
+  }
+  const providers = [...provSet].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const chosen = drawer._prov && providers.includes(drawer._prov) ? drawer._prov : null;
+  const provsEl = drawer.querySelector('#models-provs');
+  if (provsEl) {
+    const pfrag = document.createDocumentFragment();
+    for (const p of providers) {
+      const btn = document.createElement('button');
+      btn.className = chosen === p ? 'chip on' : 'chip';
+      btn.textContent = p;
+      btn.dataset.prov = p;
+      pfrag.appendChild(btn);
+    }
+    provsEl.replaceChildren(pfrag);
+  }
+
+  const listEl = drawer.querySelector('#models-list');
+  if (!listEl) return;
+  const frag = document.createDocumentFragment();
+  const ordering = c === 'Favorites' && !query;
+  if (ordering) {
+    const byId = new Map(catalog.map(m => [m.id, m]));
+    const listed = [];
+    for (const f of favs) {
+      const m = byId.get(f);
+      if (m) {
+        if ((!enc || m.e2ee) && (!chosen || obsHasProvider(m, chosen))) {
+          listed.push({ m, needs: obsNeedsPlan(m, state.access), gone: false });
+        }
+      } else if (!state.play && !enc && !chosen && catalog.length > 0) {
+        listed.push({ m: { id: f, name: f, available: true, provider_label: '', zdr: false, tee: false, price_label: '' }, needs: null, gone: true });
+      }
+    }
+    const sortable = listed.length > 1;
+    if (!listed.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.style.padding = '16px';
+      p.textContent = strings.empty_favs;
+      frag.appendChild(p);
+    } else {
+      for (const item of listed) {
+        frag.appendChild(obsBuildModelRow(item.m, {
+          selected: item.m.id === state.current,
+          fav: fset.has(item.m.id),
+          needs: item.needs,
+          lockText: item.needs ? obsLockText(item.needs, state) : '',
+          gone: item.gone,
+          sortable,
+          newChats: state.first_fav === item.m.id,
+          strings,
+        }));
+      }
+    }
+  } else {
+    const usable = [], locked = [];
+    for (const m of shown) {
+      if (chosen && !obsHasProvider(m, chosen)) continue;
+      const needs = obsNeedsPlan(m, state.access);
+      if (needs) locked.push([m, needs]);
+      else usable.push(m);
+    }
+    if (!usable.length && !locked.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.style.padding = '16px';
+      p.textContent = c === 'Favorites' ? strings.empty_favs : (state.loading && !catalog.length ? strings.loading_models : strings.empty_models);
+      frag.appendChild(p);
+    } else {
+      for (const m of usable) {
+        frag.appendChild(obsBuildModelRow(m, { selected: m.id === state.current, fav: fset.has(m.id), needs: null, lockText: '', gone: false, sortable: false, newChats: false, strings }));
+      }
+      if (locked.length) {
+        const h2 = document.createElement('h2');
+        h2.className = 'group';
+        h2.textContent = state.upgrade_heading || 'Upgrade to use';
+        frag.appendChild(h2);
+        for (const [m, needs] of locked) {
+          frag.appendChild(obsBuildModelRow(m, { selected: m.id === state.current, fav: fset.has(m.id), needs, lockText: obsLockText(needs, state), gone: false, sortable: false, newChats: false, strings }));
+        }
+      }
+    }
+  }
+  listEl.replaceChildren(frag);
+};
+const obsSyncModelsDrawer = () => {
+  const drawer = document.getElementById('models-drawer');
+  if (!drawer || drawer._wired) return;
+  drawer._wired = true;
+  drawer._prov = null;
+  drawer._userPickedCat = false;
+  const raw = drawer.dataset.initialState || '{}';
+  try { drawer._state = JSON.parse(raw); } catch (_) { drawer._state = {}; }
+  drawer._stateJson = raw;
+  drawer._cat = obsFavOk(drawer._state, window.__obsCatalog || []) ? 'Favorites' : 'All';
+  const searchEl = drawer.querySelector('#models-search');
+  if (searchEl) searchEl.addEventListener('input', () => obsRenderModels(drawer, false));
+  obsRenderModels(drawer, true);
+};
+window.obsSetCatalog = (list) => {
+  window.__obsCatalog = Array.isArray(list) ? list : [];
+  window.__obsCatalogRev = (window.__obsCatalogRev || 0) + 1;
+  const drawer = document.getElementById('models-drawer');
+  if (drawer) {
+    obsSyncModelsDrawer();
+    obsRenderModels(drawer, false);
+  }
+};
+window.obsUpdateModelsState = (state) => {
+  const drawer = document.getElementById('models-drawer');
+  if (!drawer) return;
+  obsSyncModelsDrawer();
+  const s = JSON.stringify(state);
+  if (drawer._stateJson === s) return;
+  const wasLoading = drawer._state ? !!drawer._state.loading : true;
+  drawer._state = state;
+  drawer._stateJson = s;
+  if (wasLoading && !state.loading && !drawer._userPickedCat) {
+    drawer._cat = obsFavOk(state, window.__obsCatalog || []) ? 'Favorites' : 'All';
+  }
+  obsRenderModels(drawer, false);
+};
 let mathAsked = false;
 let syncRaf = 0;
 const syncDom = () => {
   wireMsgs();
   syncCipherTail();
+  obsSyncModelsDrawer();
   const root = document.getElementById('msgs') || document;
   if (!root.querySelector('span.math-tex:not([data-typeset])')) return;
   if (window.katex) obsTypeset();
   else if (window.__obsLoadKatexNow) window.__obsLoadKatexNow();
   else if (!mathAsked) { mathAsked = true; dioxus.send({katex: true}); }
 };
-// Single delegated click listener for model picker rows so mounting 350+ rows creates 0 per-row IPC closures.
+// Delegated click handler for + menu, primary nav, back buttons, and model picker rows (0 sync XHRs).
 document.addEventListener('click', e => {
+  const plus = e.target.closest('button.plus');
+  if (plus) {
+    const open = !plus.classList.contains('open');
+    document.querySelectorAll('.plus, .plus-menu, .menu-veil').forEach(el => {
+      el.classList.toggle('open', open);
+      if (el.classList.contains('plus')) el.setAttribute('aria-expanded', String(open));
+    });
+    return;
+  }
+  if (e.target.closest('.menu-veil') || e.target.closest('.plus-menu .item.attach')) {
+    closePlusMenu();
+    return;
+  }
+  const navEl = e.target.closest('[data-nav]');
+  if (navEl) {
+    const nav = navEl.dataset.nav;
+    if (nav === 'back') { goBack(); return; }
+    if (nav === 'account') {
+      document.querySelectorAll('[data-back="overlay"], .drawer').forEach(d => { d.style.display = 'none'; });
+      dioxus.send({nav: 'account'});
+      return;
+    }
+    closePlusMenu();
+    dioxus.send({nav});
+    return;
+  }
+  const catBtn = e.target.closest('#models-cats button.chip');
+  if (catBtn && catBtn.dataset.cat) {
+    const drawer = document.getElementById('models-drawer');
+    if (drawer) {
+      drawer._userPickedCat = true;
+      drawer._cat = catBtn.dataset.cat;
+      obsRenderModels(drawer, false);
+    }
+    return;
+  }
+  const provBtn = e.target.closest('#models-provs button.chip');
+  if (provBtn && provBtn.dataset.prov) {
+    const drawer = document.getElementById('models-drawer');
+    if (drawer) {
+      drawer._prov = drawer._prov === provBtn.dataset.prov ? null : provBtn.dataset.prov;
+      obsRenderModels(drawer, false);
+    }
+    return;
+  }
   const star = e.target.closest('.pick button.star');
   if (star) {
     const row = star.closest('.pick');
-    if (row?.dataset.modelId) dioxus.send({model_star: row.dataset.modelId});
+    const id = row?.dataset.modelId;
+    if (!id) return;
+    const drawer = document.getElementById('models-drawer');
+    if (drawer && drawer._state) {
+      const favs = Array.isArray(drawer._state.favorites) ? [...drawer._state.favorites] : [];
+      const idx = favs.indexOf(id);
+      const isFav = idx === -1;
+      if (isFav) favs.push(id); else favs.splice(idx, 1);
+      drawer._state = { ...drawer._state, favorites: favs };
+      drawer._stateJson = JSON.stringify(drawer._state);
+      star.textContent = isFav ? '★' : '☆';
+      star.style.color = isFav ? 'var(--g)' : '';
+      if (drawer._cat === 'Favorites') {
+        obsRenderModels(drawer, false);
+      } else {
+        const searchEl = drawer.querySelector('#models-search');
+        obsRenderCats(drawer, drawer._state, window.__obsCatalog || [], (searchEl ? searchEl.value : '').trim().toLowerCase());
+        drawer._renderKey = JSON.stringify([drawer._cat || 'All', drawer._prov || '', (searchEl ? searchEl.value : '').trim().toLowerCase(), drawer._state.current, drawer._state.favorites, drawer._state.encrypted, drawer._state.access, drawer._state.lock_pro, drawer._state.lock_frontier, drawer._state.first_fav, drawer._state.loading, drawer._state.upgrade_heading, window.__obsCatalogRev || 0]);
+      }
+    }
+    dioxus.send({model_star: id});
     return;
   }
   const grow = e.target.closest('.pick .grow');
   if (grow) {
     const row = grow.closest('.pick');
-    if (row?.dataset.modelId) dioxus.send({model_pick: row.dataset.modelId});
+    if (!row?.dataset.modelId) return;
+    if (!row.classList.contains('locked')) {
+      const drawer = document.getElementById('models-drawer');
+      if (drawer) drawer.style.display = 'none';
+    }
+    dioxus.send({model_pick: row.dataset.modelId});
   }
-});
-document.addEventListener('focusin', e => {
-  if (e.target && e.target.id === 'composer') dioxus.send({composer_focus: true});
 });
 const scheduleSyncDom = () => {
   if (syncRaf) return;
@@ -696,11 +1037,18 @@ impl App {
             }
         })
     }
-    /// Preloads Account screen state once at startup/sign-in (or when opening Account), never after
-    /// a private chat reply. Pass `include_tx = false` when `History` is already mounted and
-    /// fetching its own summary, so `/transactions/summary` is not requested twice.
+    /// Preloads Account screen state once at Drawer open / sign-in (or when opening Account),
+    /// never after a private chat reply. Pass `include_tx = false` when `History` is already mounted
+    /// and fetching its own summary, so `/transactions/summary` is not requested twice.
+    pub(crate) fn preload_account_once(self) {
+        if !api::has_session() || ACCOUNT_PRELOADED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.preload_account(true);
+    }
     fn preload_account(self, include_tx: bool) {
         if !api::has_session() { return }
+        ACCOUNT_PRELOADED.store(true, std::sync::atomic::Ordering::SeqCst);
         bg(async move {
             let mut app = self;
             if !PLAY {
@@ -735,6 +1083,8 @@ impl App {
         });
     }
     fn signed_in(mut self) {
+        *PRIVATE_SETUP_ASKS.write() = None;
+        ACCOUNT_PRELOADED.store(false, std::sync::atomic::Ordering::SeqCst);
         self.screen.set(Screen::Chat);
         bg(sync::tick(self)); // the account's chats, without waiting for the next round (30 s)
         self.refresh_balance();
@@ -742,6 +1092,8 @@ impl App {
         self.preload_account(true);
     }
     fn sign_out(mut self) {
+        *PRIVATE_SETUP_ASKS.write() = None;
+        ACCOUNT_PRELOADED.store(false, std::sync::atomic::Ordering::SeqCst);
         chat::stop_all(self);
         self.temp_convs.write().clear();
         bg(async move { let _ = api::call("POST", "/logout", Some(json!({}))).await; api::forget(); });
@@ -888,7 +1240,7 @@ fn Root() -> Element {
         store::remove("account.json"); // 0.2.0 kept the number; the app only keeps the session now
         bg(async {
             // Leave the startup first-tap window clear; sending a message starts private sessions on demand.
-            sleep(2000).await;
+            sleep(5000).await;
             loop {
                 private::tick().await;
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -946,117 +1298,112 @@ fn Root() -> Element {
     use_hook(move || {
         if tor::wanted() { chat::watch_tor(app) }
         if IOS { let _ = web_upgrade_allowed(); }
-        chat::warm_search_async(app);
     });
     use_future(move || async move {
         let mut app = app;
+        if let Ok(cached) = tokio::task::spawn_blocking(|| store::load::<CachedCatalog>(MODELS_CACHE_FILE)).await
+            && !cached.models.is_empty()
+            && app.models.peek().is_empty()
+        {
+            if app.frontier.peek().is_empty() && !cached.frontier.is_empty() {
+                app.frontier.set(cached.frontier);
+            }
+            if app.uncensored.peek().is_empty() && !cached.uncensored.is_empty() {
+                app.uncensored.set(cached.uncensored);
+            }
+            app.models.set(cached.models);
+            chat::open_on_plan_default(app);
+        }
         if *app.screen.peek() == Screen::Chat {
             app.refresh_balance();
-            app.refresh_top_ups();
-            app.preload_account(true);
         }
-        // Hydrate cached model catalog immediately off the UI thread so cold-start taps show rows at once.
-        bg(async move {
-            let mut app = app;
-            if let Ok(cached) = tokio::task::spawn_blocking(|| store::load::<CachedCatalog>(MODELS_CACHE_FILE)).await
-                && !cached.models.is_empty()
-                && app.models.peek().is_empty()
-            {
-                if app.frontier.peek().is_empty() && !cached.frontier.is_empty() {
-                    app.frontier.set(cached.frontier);
-                }
-                if app.uncensored.peek().is_empty() && !cached.uncensored.is_empty() {
-                    app.uncensored.set(cached.uncensored);
-                }
-                app.models.set(cached.models);
-                chat::open_on_plan_default(app);
-            }
-        });
         let list = |v: &Value, k: &str| v[k].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect::<Vec<_>>();
         chat::note_models_checked();
-        let (models_res, frontier_res, uncensored_res, ()) = tokio::join!(
-            api::public("GET", "/models", None),
+        let (models_res, prefetched_un) = if PLAY && app.uncensored.peek().is_empty() {
+            let (m_res, u_res) = tokio::join!(
+                api::public("GET", "/models", None),
+                api::public("GET", "/uncensored_models", None),
+            );
+            (m_res, Some(u_res))
+        } else {
+            (api::public("GET", "/models", None).await, None)
+        };
+        let init_fr = app.frontier.peek().clone();
+        let init_un = match &prefetched_un {
+            Some(Ok(u)) => {
+                let u_list = list(u, "uncensored_models");
+                if !u_list.is_empty() {
+                    app.uncensored.set(u_list.clone());
+                }
+                u_list
+            }
+            _ => app.uncensored.peek().clone(),
+        };
+        let raw_models = match models_res {
+            Ok(v) => {
+                let v_bg = v.clone();
+                let fr_bg = init_fr.clone();
+                let un_bg = init_un.clone();
+                if let Ok(models) = tokio::task::spawn_blocking(move || parse_catalog_models(&v_bg, &fr_bg, &un_bg)).await {
+                    chat::note_models_checked();
+                    app.models.set(models);
+                    chat::open_on_plan_default(app);
+                }
+                Some(v)
+            }
+            Err(_) => {
+                chat::reset_models_checked();
+                None
+            }
+        };
+        let (frontier_res, uncensored_res, ()) = tokio::join!(
             api::public("GET", "/frontier_models", None),
-            api::public("GET", "/uncensored_models", None),
+            async {
+                match prefetched_un {
+                    Some(res) => res,
+                    None => api::public("GET", "/uncensored_models", None).await,
+                }
+            },
             code::load(app),
         );
         let frontier = frontier_res.ok().map(|v| list(&v, "frontier_models")).unwrap_or_default();
         let uncensored = uncensored_res.ok().map(|v| list(&v, "uncensored_models")).unwrap_or_default();
         if !frontier.is_empty() { app.frontier.set(frontier.clone()); }
         if !uncensored.is_empty() { app.uncensored.set(uncensored.clone()); }
-        if let Ok(v) = models_res {
-            let fr_bg = frontier.clone();
-            let un_bg = uncensored.clone();
-            if let Ok(models) = tokio::task::spawn_blocking(move || {
-                // Decision models answer typed questions through the API; they can't chat.
-                let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
-                    let id: String = m["id"].as_str().unwrap_or("").into();
-                    let raw_name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
-                    let providers: Vec<String> = m["providers"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let name = chat::strip_host_label(&raw_name, &providers);
-                    let provider_name = providers
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| chat::provider_of(&raw_name, &id));
-                    let provider_label = chat::format_providers_label(&providers);
-                    let search_lower = format!("{name}\n{id}\n{}", providers.join(" ")).to_lowercase();
-                    Model {
-                        id,
-                        name,
-                        request: m["pricing"]["request"].as_f64().unwrap_or_default(),
-                        free: m["is_free"].as_bool().unwrap_or_else(|| {
-                            ["prompt", "completion", "request", "image"].iter()
-                                .all(|key| m["pricing"][*key].as_f64().unwrap_or_default() == 0.0)
-                        }),
-                        prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
-                        completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
-                        tools: m["tools"].as_bool().unwrap_or(true),
-                        // Takes images; a server from before the field says nothing: assume it does.
-                        images: m["images"].as_bool().unwrap_or(true),
-                        // Can answer right now; the picker greys out one that can't.
-                        available: m["available"].as_bool().unwrap_or(true),
-                        context: m["context_length"].as_u64().unwrap_or(0),
-                        // Specialist use cases (Writing, Security, ...) the server tags models with.
-                        categories: m["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect(),
-                        // Takes end-to-end encrypted requests (Encrypted).
-                        e2ee: m["e2ee"] == true,
-                        // When it was first listed; the picker shows the newest first.
-                        created: m["created"].as_i64().unwrap_or(0),
-                        search_lower,
-                        provider_name,
-                        providers,
-                        provider_label,
-                        ..Default::default()
-                    }
-                }).collect();
-                models.sort_by_key(|m| (std::cmp::Reverse(m.created), m.name.to_lowercase()));
-                models.retain(|m| chat::offered(m, &un_bg));
-                chat::refresh_model_flags(&mut models, &fr_bg, &un_bg);
-                store::save(MODELS_CACHE_FILE, &CachedCatalog {
-                    models: models.clone(),
-                    frontier: fr_bg,
-                    uncensored: un_bg,
-                });
-                models
-            }).await {
-                chat::note_models_checked();
-                app.models.set(models);
-                chat::open_on_plan_default(app);
+        if let Some(v) = raw_models {
+            let fr_bg = if frontier.is_empty() { init_fr.clone() } else { frontier };
+            let un_bg = if uncensored.is_empty() { init_un.clone() } else { uncensored };
+            let changed_lists = fr_bg != init_fr || un_bg != init_un;
+            if changed_lists {
+                if let Ok(models) = tokio::task::spawn_blocking(move || {
+                    let models = parse_catalog_models(&v, &fr_bg, &un_bg);
+                    store::save(MODELS_CACHE_FILE, &CachedCatalog {
+                        models: models.clone(),
+                        frontier: fr_bg,
+                        uncensored: un_bg,
+                    });
+                    models
+                }).await
+                    && *app.models.peek() != models
+                {
+                    app.models.set(models);
+                    chat::open_on_plan_default(app);
+                }
+            } else {
+                let models_bg = app.models.peek().clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store::save(MODELS_CACHE_FILE, &CachedCatalog {
+                        models: models_bg,
+                        frontier: fr_bg,
+                        uncensored: un_bg,
+                    });
+                }).await;
             }
-        } else {
-            chat::reset_models_checked();
         }
         // An answer the app was writing when it closed: the server finished it; show it.
         if *app.screen.peek() == Screen::Chat {
+            app.refresh_top_ups();
             chat::finish_pending(app);
-            code::prewarm(app);
         }
     });
 
@@ -1074,8 +1421,9 @@ fn Root() -> Element {
         }
     });
 
-    // Chat sync: a round now, then every 30 s while the app is on screen (and 1.5 s after a change).
+    // Chat sync: a round now (briefly deferred past first taps), then every 30 s while on screen.
     use_future(move || async move {
+        sleep(if app.convs.peek().is_empty() { 400 } else { 2000 }).await;
         loop {
             // `visible` comes from the page, which is frozen while the app is away: `away` too.
             if *app.visible.peek() && !away() && !matches!(*app.screen.peek(), Screen::Login | Screen::Signup) {
@@ -1112,23 +1460,48 @@ fn Root() -> Element {
         js(&format!("window.obsSetLang && window.obsSetLang({html_lang:?}, {follow:?})"));
     });
 
+    use_effect(move || {
+        let models = app.models.read().clone();
+        if models.len() > 32 {
+            bg(async move {
+                if let Ok(payload) = tokio::task::spawn_blocking(move || chat::serialize_catalog_json(&models)).await {
+                    js(&format!("window.obsSetCatalog && window.obsSetCatalog({payload})"));
+                }
+            });
+        } else {
+            let payload = chat::serialize_catalog_json(&models);
+            js(&format!("window.obsSetCatalog && window.obsSetCatalog({payload})"));
+        }
+    });
+
     use_future(move || async move {
         let mut app = app;
         let mut e = document::eval(&format!("{BRIDGE_IOS}{BRIDGE}"));
-        schedule_katex(false);
         while let Ok(v) = e.recv::<Value>().await {
             if let Some(tag) = v["lang"].as_str() {
                 i18n::set_system_locale(tag)
             } else if let Some(s) = v["sandbox"].as_str() {
                 code::on_sandbox(s)
             } else if v["katex"] == true {
-                schedule_katex(true)
+                schedule_katex()
+            } else if let Some(nav) = v["nav"].as_str() {
+                match nav {
+                    "drawer" => app.overlay.set(Overlay::Drawer),
+                    "models" => {
+                        if api::has_session() { app.overlay.set(Overlay::Models) }
+                        else { app.say("Create an account to choose from every model"); app.screen.set(Screen::Signup) }
+                    }
+                    "new_chat" => chat::new_chat(app),
+                    "account" => {
+                        app.overlay.set(Overlay::None);
+                        app.screen.set(Screen::Account);
+                    }
+                    _ => {}
+                }
             } else if let Some(id) = v["model_star"].as_str() {
                 chat::toggle_favorite_model(app, id)
             } else if let Some(id) = v["model_pick"].as_str() {
                 chat::pick_model_row(app, id)
-            } else if v["composer_focus"] == true {
-                code::prewarm_now(app)
             } else if let Some(url) = v["link"].as_str() {
                 open_url(url)
             } else if v["back"] == true {
@@ -1144,8 +1517,9 @@ fn Root() -> Element {
             } else if let Some(vis) = v["visible"].as_bool() {
                 #[cfg(feature = "e2e")]
                 eprintln!("E2E page visible: {vis}");
+                let was_vis = *app.visible.peek();
                 app.visible.set(vis);
-                if vis {
+                if vis && !was_vis {
                     api::kick();
                     app.work_wallet(false);
                     bg(sync::tick(app));
@@ -1251,6 +1625,63 @@ fn Root() -> Element {
 /// shown, never again on this phone; the Account screen keeps the upgrade.
 pub static OFFER_CODE: GlobalSignal<bool> = Signal::global(|| !store::load::<bool>(CODE_OFFER_SEEN));
 const CODE_OFFER_SEEN: &str = "code-offer-seen.json";
+static ACCOUNT_PRELOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn parse_catalog_models(v: &Value, fr: &[String], un: &[String]) -> Vec<Model> {
+    // Decision models answer typed questions through the API; they can't chat.
+    let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
+        let id: String = m["id"].as_str().unwrap_or("").into();
+        let raw_name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
+        let providers: Vec<String> = m["providers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = chat::strip_host_label(&raw_name, &providers);
+        let provider_name = providers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| chat::provider_of(&raw_name, &id));
+        let provider_label = chat::format_providers_label(&providers);
+        let search_lower = format!("{name}\n{id}\n{}", providers.join(" ")).to_lowercase();
+        Model {
+            id,
+            name,
+            request: m["pricing"]["request"].as_f64().unwrap_or_default(),
+            free: m["is_free"].as_bool().unwrap_or_else(|| {
+                ["prompt", "completion", "request", "image"].iter()
+                    .all(|key| m["pricing"][*key].as_f64().unwrap_or_default() == 0.0)
+            }),
+            prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
+            completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
+            tools: m["tools"].as_bool().unwrap_or(true),
+            // Takes images; a server from before the field says nothing: assume it does.
+            images: m["images"].as_bool().unwrap_or(true),
+            // Can answer right now; the picker greys out one that can't.
+            available: m["available"].as_bool().unwrap_or(true),
+            context: m["context_length"].as_u64().unwrap_or(0),
+            // Specialist use cases (Writing, Security, ...) the server tags models with.
+            categories: m["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect(),
+            // Takes end-to-end encrypted requests (Encrypted).
+            e2ee: m["e2ee"] == true,
+            // When it was first listed; the picker shows the newest first.
+            created: m["created"].as_i64().unwrap_or(0),
+            search_lower,
+            provider_name,
+            providers,
+            provider_label,
+            ..Default::default()
+        }
+    }).collect();
+    models.sort_by_key(|m| (std::cmp::Reverse(m.created), m.name.to_lowercase()));
+    models.retain(|m| chat::offered(m, un));
+    chat::refresh_model_flags(&mut models, fr, un);
+    models
+}
+
 /// Whether the private-sessions setup ([`chat::PrivateSetup`]) asks on this launch: `None` until it
 /// knows. The upgrade waits for a `Some(false)`, so the two sheets never stack.
 pub static PRIVATE_SETUP_ASKS: GlobalSignal<Option<bool>> = Signal::global(|| None);
@@ -1756,12 +2187,12 @@ fn NamedKeys() -> Element {
 
 #[component]
 fn AccountHeader() -> Element {
-    let mut app = use_context::<App>();
+    let app = use_context::<App>();
     let lang = i18n::active(&app);
     let t = |s: &'static str| i18n::tr(lang, s);
     rsx! {
         div { class: "bar",
-            button { class: "icon", aria_label: t("Back to chat"), onclick: move |_| app.screen.set(Screen::Chat), "←" }
+            button { class: "icon", aria_label: t("Back to chat"), "data-nav": "back", "←" }
             div { class: "title", {t("Account")} }
             div { style: "width: 46px" }
         }
@@ -2694,7 +3125,7 @@ fn Funds() -> Element {
     rsx! {
         div { class: "screen", "data-back": "1",
             div { class: "bar",
-                button { class: "icon", onclick: move |_| { let mut s = app.screen; s.set(Screen::Account) }, "←" }
+                button { class: "icon", "data-nav": "back", "←" }
                 div { class: "title", {plan.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| t_str("Add funds").into())} }
                 div { style: "width: 46px" }
             }

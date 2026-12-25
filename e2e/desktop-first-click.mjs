@@ -15,7 +15,7 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const BIN = process.env.OBSCURIFY_BIN || join(ROOT, 'target/debug/obscurify');
 const PORT = Number(process.env.MOCK_PORT || 18766);
 
-const models = Array.from({ length: 350 }, (_, i) => ({
+const models = Array.from({ length: 450 }, (_, i) => ({
   id: i === 0 ? 'deepseek/deepseek-v4-flash' : `vendor-${i % 10}/model-${i}`,
   name: i === 0 ? 'DeepSeek V4 Flash' : `Vendor ${i % 10}: Model ${i}`,
   providers: [`Host ${i % 5}`],
@@ -197,6 +197,11 @@ async function run() {
     $('button.plus').click();
     await until(() => !$('.plus-menu.open'), 5000, '+ menu closed');
 
+    // Before opening Drawer, verify startup did not stampede Account-only endpoints.
+    const snapBeforeDrawer = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+    ok((snapBeforeDrawer.hits['/web/api_keys'] || 0) === 0, 'startup skipped /web/api_keys until Drawer (' + (snapBeforeDrawer.hits['/web/api_keys'] || 0) + ')');
+    ok((snapBeforeDrawer.hits['/transactions/summary'] || 0) === 0, 'startup skipped /transactions/summary until Drawer (' + (snapBeforeDrawer.hits['/transactions/summary'] || 0) + ')');
+
     // Immediate first tap on Drawer (60 chats) right after mount.
     const tDrawer = performance.now();
     $('.bar .icon').click();
@@ -204,14 +209,18 @@ async function run() {
     await twoRaf();
     const drawerMs = Math.round(performance.now() - tDrawer);
     ok(drawerMs < 200, 'cold immediate first tap Drawer (60 items) painted in ' + drawerMs + 'ms');
+    const tDrawerBack = performance.now();
     $('.veil').click();
     await until(() => !$('div.drawer'), 5000, 'drawer closed');
+    await twoRaf();
+    const drawerBackMs = Math.round(performance.now() - tDrawerBack);
+    ok(drawerBackMs < 80, 'first-time Drawer Back closed in ' + drawerBackMs + 'ms (<80ms)');
 
-    // Immediate first tap on Model picker; wait for /models preload to populate 300 rows and verify delegation.
+    // Immediate first tap on Model picker; wait for /models preload to populate 400 rows and verify delegation.
     $('.title.model').click();
-    await until(() => $$('.pick').length >= 300, 10000, '300+ offered model rows');
+    await until(() => $$('.pick').length >= 400, 10000, '400+ offered model rows');
     const pickCount = $$('.pick').length;
-    ok(pickCount === 300, 'cold run rendered ' + pickCount + ' offered model rows');
+    ok(pickCount === 400, 'cold run rendered ' + pickCount + ' offered model rows');
 
     // Test delegated star toggle and model selection.
     const firstRow = $$('.pick')[1];
@@ -220,31 +229,50 @@ async function run() {
     firstRow.querySelector('button.star').click();
     await until(() => firstRow.querySelector('button.star').textContent.trim() === '★', 5000, 'delegated star toggled');
     ok(true, 'delegated click toggled favorite star for ' + pickedId);
-    // Unstar so the warm launch opens directly on All (300 rows) instead of 1 favorite.
+    // Unstar so the warm launch opens directly on All (400 rows) instead of 1 favorite.
     firstRow.querySelector('button.star').click();
     await until(() => firstRow.querySelector('button.star').textContent.trim() === '☆', 5000, 'delegated star untoggled');
-    firstRow.querySelector('.grow').click();
+
+    // First-time Back close on 400-row Model picker.
+    const tPickerBack = performance.now();
+    $('.drawer .bar .icon').click();
+    await until(() => !$('div.drawer'), 5000, 'picker closed via Back');
+    await twoRaf();
+    const pickerBackMs = Math.round(performance.now() - tPickerBack);
+    ok(pickerBackMs < 80, 'first-time Model picker (400 rows) Back closed in ' + pickerBackMs + 'ms (<80ms)');
+
+    // Reopen and verify delegated selection.
+    $('.title.model').click();
+    await until(() => $$('.pick').length === 400, 5000, '400 model rows reopened');
+    const pickRow = $$('.pick')[1];
+    pickRow.querySelector('.grow').click();
     await until(() => !$('div.drawer'), 5000, 'picker closed after selection');
     await until(() => $('.title.model').textContent.includes(pickedName), 5000, 'title updated to picked model');
     ok(true, 'delegated click selected model ' + pickedName);
 
-    // Wait for idle KaTeX preload & startup endpoints.
-    await until(() => window.katex && typeof window.katex.renderToString === 'function', 10000, 'katex idle preload');
-    ok(true, 'window.katex idle-preloaded at startup before any math reply');
+    // KaTeX must stay unloaded during normal chat navigation (on-demand only).
+    ok(!window.katex, 'window.katex stayed unloaded at startup without math replies');
 
-    // Check drawer search works via prewarmed index.
+    // Verify startup catalog + balance/tier fetches happened once (with gzip on /models).
+    const snapStartup = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+    ok(snapStartup.sawGzipOnModels === true, 'client requested gzip on /models and decoded compressed catalog');
+    ok((snapStartup.hits['/get_user_balance'] || 0) === 1, 'startup fetched /get_user_balance once (' + snapStartup.hits['/get_user_balance'] + ')');
+    ok((snapStartup.hits['/account_tier'] || 0) === 1, 'startup fetched /account_tier once (' + snapStartup.hits['/account_tier'] + ')');
+
+    // Check drawer search works via lazy index warmed on Drawer open, and Account preloads after Drawer open.
     $('.bar .icon').click();
     await until(() => $('#chat-find'), 5000, 'drawer search input');
     const find = $('#chat-find');
     find.value = 'quokkabody';
     find.dispatchEvent(new Event('input', { bubbles: true }));
     await until(() => $$('.drawer .item').length === 1 && $('.drawer .item').textContent.includes('Conversation 59'), 5000, 'search hit from warmed index');
-    ok(true, 'drawer body search found Conversation 59 via prewarmed index');
+    ok(true, 'drawer body search found Conversation 59 via warmed index');
 
+    await until(async () => {
+      const s = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+      return (s.hits['/web/api_keys'] || 0) >= 1 && (s.hits['/transactions/summary'] || 0) >= 1;
+    }, 5000, 'Drawer preload_account_once');
     const snapBeforeAccount = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
-    ok(snapBeforeAccount.sawGzipOnModels === true, 'client requested gzip on /models and decoded compressed catalog');
-    ok((snapBeforeAccount.hits['/get_user_balance'] || 0) === 1, 'startup fetched /get_user_balance once (' + snapBeforeAccount.hits['/get_user_balance'] + ')');
-    ok((snapBeforeAccount.hits['/account_tier'] || 0) === 1, 'startup fetched /account_tier once (' + snapBeforeAccount.hits['/account_tier'] + ')');
 
     // Check Account shows preloaded state with zero Loading text.
     $('.drawer .foot .account').click();
@@ -256,9 +284,17 @@ async function run() {
     ok(text.includes('$1.25'), 'Account shows preloaded daily transaction summary');
     ok(!/Loading…|Loading\\.\\.\\./.test(text), 'Account shows zero Loading text');
 
+    // First-time Back from Account to Chat.
+    const tAccountBack = performance.now();
+    $('button[aria-label="Back to chat"]').click();
+    await until(() => $('#composer'), 5000, 'back to chat composer');
+    await twoRaf();
+    const accountBackMs = Math.round(performance.now() - tAccountBack);
+    ok(accountBackMs < 100, 'first-time Account Back returned to chat in ' + accountBackMs + 'ms (<100ms)');
+
     await sleep(300);
     const snap = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
-    for (const ep of ['/models', '/frontier_models', '/uncensored_models', '/code_mode', '/get_user_balance', '/account_tier', '/web/api_keys', '/transactions/summary']) {
+    for (const ep of ['/models', '/frontier_models', '/uncensored_models', '/code_mode', '/get_user_balance', '/account_tier']) {
       ok((snap.hits[ep] || 0) >= 1, 'preloaded at startup: ' + ep + ' (' + (snap.hits[ep] || 0) + ')');
     }
     const keysDelta = (snap.hits['/web/api_keys'] || 0) - (snapBeforeAccount.hits['/web/api_keys'] || 0);
@@ -283,7 +319,7 @@ run();
 
   const modelsBeforeWarm = hits.get('/models') || 0;
 
-  // Run 2: Warm launch with models-cache.json present — immediate Model picker tap renders 300 rows at once.
+  // Run 2: Warm launch with models-cache.json present — immediate Model picker tap renders 400 rows at once.
   const warmCode = `
 ${commonHelpers}
 async function run() {
@@ -291,12 +327,18 @@ async function run() {
     await until(() => $('#composer') && $('.title.model'), 15000, 'warm chat composer');
     const tModels = performance.now();
     $('.title.model').click();
-    await until(() => $$('.pick').length >= 300, 5000, '300 cached model rows');
+    await until(() => $$('.pick').length >= 400, 5000, '400 cached model rows');
     await twoRaf();
     const modelsMs = Math.round(performance.now() - tModels);
     const pickCount = $$('.pick').length;
-    ok(pickCount === 300, 'warm immediate first tap Model picker rendered ' + pickCount + ' rows in ' + modelsMs + 'ms (after 2 rAFs)');
-    ok(modelsMs < 250, 'warm Model picker (300 rows) painted in ' + modelsMs + 'ms (<250ms on software Xvfb)');
+    ok(pickCount === 400, 'warm immediate first tap Model picker rendered ' + pickCount + ' rows in ' + modelsMs + 'ms (after 2 rAFs)');
+    ok(modelsMs < 100, 'warm Model picker (400 rows) painted in ' + modelsMs + 'ms (<100ms on software Xvfb)');
+    const tBack = performance.now();
+    $('.drawer .bar .icon').click();
+    await until(() => !$('div.drawer'), 5000, 'warm picker closed via Back');
+    await twoRaf();
+    const backMs = Math.round(performance.now() - tBack);
+    ok(backMs < 80, 'warm Model picker (400 rows) Back closed in ' + backMs + 'ms (<80ms)');
     await sleep(300);
     const snap = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
     const delta = (snap.hits['/models'] || 0) - ${modelsBeforeWarm};

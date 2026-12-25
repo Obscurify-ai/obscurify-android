@@ -478,9 +478,6 @@ pub(crate) fn warm_search_async(app: App) {
         if let Some(bytes) = pruned {
             let _ = tokio::task::spawn_blocking(move || store::save_bytes(VECTORS_FILE, &bytes)).await;
         }
-        if store::load_bytes(MODEL_FILE).is_some() {
-            bg(async { let _ = load_embedder().await; });
-        }
         if !app.find.peek().trim().is_empty() && !crate::away() {
             let mut app = app;
             let next = *app.find_rev.peek() + 1;
@@ -930,7 +927,7 @@ fn rename_chat(mut app: App, id: &str, title: &str) {
 }
 
 /// A fresh chat, leaving any running chats streaming in the background.
-fn new_chat(app: App) {
+pub(crate) fn new_chat(app: App) {
     start_new_chat(app);
 }
 
@@ -1759,8 +1756,26 @@ fn restore_math(mut html: String, math: &[(String, bool)]) -> String {
 /// bare addresses made into links, and images turned into links (a model's image would load from a
 /// third party and reveal the phone's IP).
 pub fn md(s: &str) -> String {
-    let (s, math) = protect_math(s);
-    restore_math(md_html(&s), &math)
+    if s.len() > 65_536 {
+        let (s, math) = protect_math(s);
+        return restore_math(md_html(&s), &math);
+    }
+    static MD_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    let cache = MD_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(g) = cache.lock()
+        && let Some(hit) = g.get(s)
+    {
+        return hit.clone();
+    }
+    let (protected, math) = protect_math(s);
+    let html = restore_math(md_html(&protected), &math);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 256 {
+            g.clear();
+        }
+        g.insert(s.to_string(), html.clone());
+    }
+    html
 }
 
 fn md_html<'a>(s: &'a str) -> String {
@@ -1944,14 +1959,6 @@ fn provider_str(m: &Model) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn model_has_provider(m: &Model, p: &str) -> bool {
-    if m.providers.is_empty() {
-        provider_str(m).as_ref() == p
-    } else {
-        m.providers.iter().any(|h| h == p)
-    }
-}
-
 /// Said when images meet a model that can't read them (the model list's `images` is false).
 pub const IMAGES_NOT_SUPPORTED: &str = "This model does not support images.";
 
@@ -2029,21 +2036,17 @@ fn PlusMenu(code_enabled: bool, capable: bool, tools_able: bool, separate: bool,
     let mut app = use_context::<App>();
     let lang = crate::i18n::active(&app);
     let t = |s: &'static str| crate::i18n::tr(lang, s);
-    let mut menu = use_signal(|| false);
     rsx! {
-        if *menu.read() {
-            div { class: "menu-veil", onclick: move |_| menu.set(false) }
-        }
+        div { class: "menu-veil" }
         div { class: "plus-wrap",
-            button { class: if *menu.read() { "plus open" } else { "plus" }, aria_label: "Attach, tools and code", aria_expanded: "{menu}",
-                onclick: move |_| { let v = !*menu.peek(); menu.set(v) },
+            button { class: "plus", aria_label: "Attach, tools and code", aria_expanded: "false",
                 svg { view_box: "0 0 24 24", width: "22", height: "22",
                     path { d: "M12 5v14M5 12h14", fill: "none", stroke: "currentColor", stroke_width: "2.2", stroke_linecap: "round" }
                 }
             }
-            div { class: if *menu.read() { "plus-menu open" } else { "plus-menu" }, role: "menu",
+            div { class: "plus-menu", role: "menu",
                 // Any file or photo; the app tells which (see BRIDGE in main.rs).
-                button { class: "item attach", role: "menuitem", onclick: move |_| menu.set(false),
+                button { class: "item attach", role: "menuitem",
                     svg { view_box: "0 0 24 24", width: "20", height: "20",
                         path { d: "M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
                     }
@@ -2140,17 +2143,14 @@ pub fn ChatView() -> Element {
     rsx! {
         div { class: "screen",
             div { class: "bar",
-                button { class: "icon", onclick: move |_| app.overlay.set(Overlay::Drawer), "☰" }
-                div { class: "title model", onclick: move |_| {
-                    if api::has_session() { app.overlay.set(Overlay::Models) }
-                    else { app.say("Create an account to choose from every model"); app.screen.set(Screen::Signup) }
-                },
+                button { class: "icon", "data-nav": "drawer", "☰" }
+                div { class: "title model", "data-nav": "models",
                     if app.settings.read().encrypted && api::has_session() {
                         svg { class: "verify-mark", view_box: "0 0 24 24", width: "15", height: "15", fill: "none", stroke: "currentColor", stroke_width: "2.2", stroke_linecap: "round", stroke_linejoin: "round",
                             rect { x: "5", y: "11", width: "14", height: "10", rx: "2" } path { d: "M8 11V7a4 4 0 0 1 8 0v4" } }
                     }
                     {app.model_name(&model)} " ▾" }
-                button { class: "icon", onclick: move |_| { new_chat(app); }, "＋" }
+                button { class: "icon", "data-nav": "new_chat", "＋" }
             }
             div { id: "msgs",
                 MessageList {}
@@ -2249,13 +2249,26 @@ fn PrivateSetup() -> Element {
     let app = use_context::<App>();
     let mut shown = use_signal(|| false);
     use_hook(move || {
-        let may_ask = api::has_session() && !crate::private::on() && !store::load::<bool>(PRIVATE_SETUP_LATER);
-        let signed_in = api::has_session();
+        if !api::has_session() {
+            return;
+        }
+        if let Some(prev) = *crate::PRIVATE_SETUP_ASKS.peek() {
+            if prev && !store::load::<bool>(PRIVATE_SETUP_LATER) {
+                shown.set(true);
+            }
+            return;
+        }
+        let may_ask = !crate::private::on() && !store::load::<bool>(PRIVATE_SETUP_LATER);
+        let may_new_code = !crate::private::has_code();
+        if !may_ask && !may_new_code {
+            *crate::PRIVATE_SETUP_ASKS.write() = Some(false);
+            return;
+        }
         bg(async move {
-            let v = if signed_in { api::get("/private_setup").await.ok() } else { None };
+            let v = api::get("/private_setup").await.ok();
             let asks = may_ask && v.as_ref().is_some_and(|v| v["ask"] == true);
             // The account got its code on another device since this phone signed in.
-            let new_code = !crate::private::has_code() && v.as_ref().is_some_and(|v| v["new_code"] == true);
+            let new_code = may_new_code && v.as_ref().is_some_and(|v| v["new_code"] == true);
             *crate::NEW_CODE_ELSEWHERE.write() = new_code;
             if new_code && !asks && !store::load::<bool>(crate::ENTER_CODE_LATER) {
                 *crate::ENTER_CODE.write() = true;
@@ -2663,7 +2676,13 @@ fn ago(ms: i64) -> String {
 #[component]
 fn Drawer() -> Element {
     let mut app = use_context::<App>();
-    use_hook(move || warm_search_async(app));
+    use_hook(move || {
+        bg(async move {
+            crate::sleep(100).await;
+            warm_search_async(app);
+            app.preload_account_once();
+        });
+    });
     let mut confirm = use_signal(|| None::<String>);
     let mut wiping = use_signal(|| false);
     let mut renaming = use_signal(|| None::<String>);
@@ -2712,7 +2731,7 @@ fn Drawer() -> Element {
     let tor = TOR.read().clone();
     let mut always = use_signal(crate::tor::always);
     rsx! {
-        div { class: "veil", "data-back": "1", onclick: move |_| app.overlay.set(Overlay::None) }
+        div { class: "veil", "data-back": "overlay", "data-nav": "back" }
         div { class: "drawer",
             div { class: "bar",
                 div { class: "title", style: "text-align: left; padding-left: 8px",
@@ -2797,7 +2816,10 @@ fn Drawer() -> Element {
                         autocomplete: "off",
                         spellcheck: "false",
                         initial_value: "{q}",
-                        oninput: move |e| app.find.set(e.value()),
+                        oninput: move |e| {
+                            warm_search_async(app);
+                            app.find.set(e.value());
+                        },
                     }
                     if !q.is_empty() {
                         button {
@@ -2862,14 +2884,14 @@ fn Drawer() -> Element {
             }
             div { class: "foot",
                 if api::has_session() {
-                    button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Account) },
+                    button { class: "account", "data-nav": "account",
                         span { {t("Account")} }
                         // A plan with weekly limits shows its usage instead of dollars.
                         if !app.plan.read()["usage_week"].is_object() && let Some(b) = *app.balance.read() { span { class: "bal", {usd(b)} } }
                     }
                     crate::UsageBars {}
                 } else {
-                    button { class: "account", onclick: move |_| { app.overlay.set(Overlay::None); app.screen.set(Screen::Account) }, span { {t("Account")} } }
+                    button { class: "account", "data-nav": "account", span { {t("Account")} } }
                 }
                 // GitHub, X and Reddit above More info; API docs on the bottom line to save a row.
                 // Not in the Play build: those pages sell plans and list uncensored models,
@@ -3087,9 +3109,83 @@ fn needs_plan(id: &str, access: Option<Access>, frontier: &[String], uncensored:
     }
 }
 
+/// Serializes compact catalog records for the JS-rendered `#models-drawer` picker.
+pub(crate) fn serialize_catalog_json(models: &[Model]) -> String {
+    let items: Vec<Value> = models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": m.name,
+                "providers": m.providers,
+                "provider_str": provider_str(m).as_ref(),
+                "provider_label": m.provider_label,
+                "free": m.free,
+                "is_cheap": m.is_cheap,
+                "is_reasoning": m.is_reasoning,
+                "is_frontier": m.is_frontier,
+                "is_uncensored": m.is_uncensored,
+                "zdr": m.zdr,
+                "tee": m.tee,
+                "e2ee": m.e2ee,
+                "available": m.available,
+                "categories": m.categories,
+                "price_label": if m.price_label.is_empty() { per_million(m) } else { m.price_label.clone() },
+                "search_lower": if m.search_lower.is_empty() {
+                    format!("{}\n{}\n{}", m.name, m.id, m.providers.join(" ")).to_lowercase()
+                } else {
+                    m.search_lower.clone()
+                },
+            })
+        })
+        .collect();
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn models_state_json(app: &App) -> String {
+    let lang = crate::i18n::active(app);
+    let t = |s: &'static str| crate::i18n::tr(lang, s);
+    let settings = app.settings.read();
+    let access = *app.access.read();
+    let loading = app.models.read().is_empty();
+    let categories: Vec<(&'static str, &'static str)> = CATEGORIES
+        .iter()
+        .filter(|&&k| !PLAY || !matches!(k, "Uncensored" | "Roleplay"))
+        .map(|&k| (k, t(k)))
+        .collect();
+    let upgrade_heading = if !PLAY || crate::web_upgrade_allowed() {
+        t("Upgrade to use")
+    } else {
+        t("Not on your plan")
+    };
+    let first_fav = first_usable_favorite(app);
+    let state = json!({
+        "current": settings.model,
+        "favorites": settings.favorites,
+        "encrypted": settings.encrypted && api::has_session(),
+        "access": access.map(|a| json!({ "frontier": a.frontier, "uncensored": a.uncensored })),
+        "lock_pro": lock_text("Pro"),
+        "lock_frontier": lock_text("Casual or Pro"),
+        "play": PLAY,
+        "upgrade_heading": upgrade_heading,
+        "first_fav": first_fav,
+        "loading": loading,
+        "categories": categories,
+        "strings": {
+            "unavailable": t(" (Unavailable)"),
+            "new_chats": t("New chats"),
+            "gone": t("No longer offered"),
+            "empty_favs": t("Star models to keep them here."),
+            "empty_models": t("No models"),
+            "loading_models": t("Loading…"),
+        }
+    });
+    serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string())
+}
+
 #[component]
 fn Models() -> Element {
-    let mut app = use_context::<App>();
+    let app = use_context::<App>();
     // Which models can answer right now, checked off the UI thread when opening the picker (skipped if checked recently at startup).
     use_future(move || async move {
         let mut app = app;
@@ -3116,149 +3212,24 @@ fn Models() -> Element {
             for m in app.models.write().iter_mut() { m.available = !down.contains(m.id.as_str()) }
         }
     });
-    let fav_ok = {
-        let s = app.settings.read();
-        let encrypting = s.encrypted && api::has_session();
-        let ms = app.models.read();
-        s.favorites.iter().any(|f| !encrypting || ms.iter().any(|m| &m.id == f && m.e2ee))
-    };
-    let mut cat = use_signal(move || if fav_ok { "Favorites" } else { "All" });
-    let mut q = use_signal(String::new);
-    let mut prov = use_signal(|| None::<String>);
-    let settings = app.settings.read();
-    let current = settings.model.clone();
-    let favs = &settings.favorites;
-    let fav_set: std::collections::HashSet<&str> = favs.iter().map(|s| s.as_str()).collect();
-    let encrypted = settings.encrypted && api::has_session();
-    let access = *app.access.read();
-    let models = app.models.read();
-    let query = q.read().trim().to_lowercase();
-    let search_words = query.split_whitespace();
-    let c = *cat.read();
-    let in_cat = |m: &Model, k: &str, fset: &std::collections::HashSet<&str>| {
-        match k {
-            "Favorites" => fset.contains(m.id.as_str()),
-            "Free" => m.free,
-            "Cheap" => m.is_cheap,
-            "Reasoning" => m.is_reasoning,
-            "Uncensored" => m.is_uncensored,
-            "Frontier" => m.is_frontier,
-            "All" => true,
-            _ => m.categories.iter().any(|c| c == k),
-        }
-    };
-    // Categories with models the plan can use come first and ones it can't use any of last;
-    // empty ones are hidden (Favorites stays, to say how to fill it).
-    let chips_memo = use_memo(move || {
-        let s = app.settings.read();
-        let enc = s.encrypted && api::has_session();
-        let fset: std::collections::HashSet<&str> = s.favorites.iter().map(|f| f.as_str()).collect();
-        let acc = *app.access.read();
-        let ms_all = app.models.read();
-        let mut out: Vec<(&'static str, bool)> = CATEGORIES.iter().filter(|&&k| !PLAY || !matches!(k, "Uncensored" | "Roleplay")).filter_map(|&k| {
-            let match_k = |m: &Model| {
-                match k {
-                    "Favorites" => fset.contains(m.id.as_str()),
-                    "Free" => m.free,
-                    "Cheap" => m.is_cheap,
-                    "Reasoning" => m.is_reasoning,
-                    "Uncensored" => m.is_uncensored,
-                    "Frontier" => m.is_frontier,
-                    "All" => true,
-                    _ => m.categories.iter().any(|c| c == k),
-                }
-            };
-            let mut ms = ms_all.iter().filter(|m| (!enc || m.e2ee) && match_k(m)).peekable();
-            if ms.peek().is_none() { return (k == "Favorites" || k == "All").then_some((k, false)) }
-            Some((k, ms.all(|m| needs_plan_for(m, acc).is_some())))
-        }).collect();
-        out.sort_by_key(|&(_, locked)| locked);
-        out
-    });
-    let chips = chips_memo();
-    let needs = |m: &Model| needs_plan_for(m, access);
-    // A search looks through every model, whatever category is picked.
-    let shown: Vec<&Model> = models.iter()
-        .filter(|m| !encrypted || m.e2ee)
-        .filter(|m| !query.is_empty() || in_cat(m, c, &fav_set))
-        .filter(|m| {
-            if query.is_empty() {
-                return true;
-            }
-            let fallback;
-            let haystack = if m.search_lower.is_empty() {
-                fallback = format!("{} {}", m.name, m.id).to_lowercase();
-                &fallback
-            } else {
-                &m.search_lower
-            };
-            search_words.clone().all(|word| haystack.contains(word))
-        })
-        .collect();
-    // Only providers with models in the category (or the search) are offered; a picked provider
-    // the category doesn't have stops filtering until one that has it is picked again.
-    let mut providers: Vec<String> = shown
-        .iter()
-        .flat_map(|m| {
-            if m.providers.is_empty() {
-                vec![provider_str(m).into_owned()]
-            } else {
-                m.providers.clone()
-            }
-        })
-        .filter(|p| !p.is_empty())
-        .collect();
-    providers.sort_by_key(|p| p.to_lowercase());
-    providers.dedup();
-    let chosen = prov.read().clone().filter(|p| providers.contains(p));
-    let (usable, locked): (Vec<Model>, Vec<Model>) = shown.into_iter()
-        .filter(|m| chosen.as_deref().is_none_or(|p| model_has_provider(m, p)))
-        .cloned()
-        .partition(|m| needs(m).is_none());
-    let locked: Vec<(Model, &'static str)> = locked.into_iter().map(|m| { let n = needs(&m).unwrap_or(""); (m, n) }).collect();
-    // Favorites are one list in their own order, dragged by the handle: the ones the plan doesn't
-    // include and the ones no longer offered stay in their places, so the order shown is the order
-    // new chats follow. (The Play build never names a model it doesn't offer.)
-    let ordering = c == "Favorites" && query.is_empty();
-    let listed: Vec<(Model, Option<&'static str>, bool)> = if !ordering { vec![] } else {
-        favs.iter().filter_map(|f| match models.iter().find(|m| &m.id == f) {
-            Some(m) => ((!encrypted || m.e2ee) && chosen.as_deref().is_none_or(|p| model_has_provider(m, p))).then(|| (m.clone(), needs(m), false)),
-            None => (!PLAY && !encrypted && chosen.is_none() && !models.is_empty())
-                .then(|| (Model { id: f.clone(), name: f.clone(), ..Default::default() }, None, true)),
-        }).collect()
-    };
-    let new_chats = if ordering { first_usable_favorite(&app) } else { None };
-    let sortable = listed.len() > 1;
-    let (usable, locked) = if ordering { (vec![], vec![]) } else { (usable, locked) };
-
     let lang = crate::i18n::active(&app);
     let t = |s: &'static str| crate::i18n::tr(lang, s);
+    let initial_state = models_state_json(&app);
+    use_effect(move || {
+        let state_js = models_state_json(&app);
+        js(&format!("window.obsUpdateModelsState && window.obsUpdateModelsState({state_js})"));
+    });
     rsx! {
-        div { class: "drawer", "data-back": "1", style: "width: 100%; max-width: none; border: 0",
+        div { class: "drawer", id: "models-drawer", "data-back": "overlay", "data-initial-state": "{initial_state}", style: "width: 100%; max-width: none; border: 0",
             div { class: "bar",
-                button { class: "icon", onclick: move |_| app.overlay.set(Overlay::None), "←" }
+                button { class: "icon", "data-nav": "back", "←" }
                 div { class: "title", {t("Model")} }
                 div { style: "width: 46px" }
             }
-            input { class: "search", placeholder: t("Search models"), oninput: move |e| q.set(e.value()) }
-            div { class: "toggles", style: "padding: 0 12px 8px",
-                for (k, off) in chips {
-                    button { class: format!("chip{}{}", if c == k && query.is_empty() { " on" } else { "" }, if off { " locked" } else { "" }), onclick: move |_| cat.set(k), {t(k)} }
-                }
-            }
-            div { class: "toggles providers", style: "padding: 0 12px 8px",
-                for p in providers {
-                    button { class: if chosen.as_ref() == Some(&p) { "chip on" } else { "chip" },
-                        onclick: { let p = p.clone(); move |_| { let same = prov.peek().as_ref() == Some(&p); prov.set(if same { None } else { Some(p.clone()) }) } }, "{p}" }
-                }
-            }
-            div { class: "scroll", style: "padding: 0",
-                if usable.is_empty() && locked.is_empty() && listed.is_empty() { p { class: "muted", style: "padding: 16px", if c == "Favorites" { {t("Star models to keep them here.")} } else { {t("No models")} } } }
-                for (m, n, gone) in listed { ModelRow { key: "fav-{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: n, lang, gone, sortable, new_chats: new_chats.as_ref() == Some(&m.id) } }
-                for m in usable { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: None, lang } }
-                if !locked.is_empty() { h2 { class: "group", if !PLAY || crate::web_upgrade_allowed() { {t("Upgrade to use")} } else { {t("Not on your plan")} } } }
-                for (m, n) in locked { ModelRow { key: "{m.id}", m: m.clone(), selected: m.id == current, fav: fav_set.contains(m.id.as_str()), needs: Some(n), lang } }
-            }
+            input { class: "search", id: "models-search", placeholder: t("Search models") }
+            div { class: "toggles", id: "models-cats", style: "padding: 0 12px 8px" }
+            div { class: "toggles providers", id: "models-provs", style: "padding: 0 12px 8px" }
+            div { class: "scroll", id: "models-list", style: "padding: 0" }
         }
     }
 }
@@ -3297,38 +3268,6 @@ pub fn pick_model_row(mut app: App, id: &str) {
     app.settings.write().model = m.id;
     app.save_settings();
     app.overlay.set(Overlay::None);
-}
-
-/// A model in the picker. One the plan doesn't include (`needs` names the plan it needs) opens
-/// Account, where the plan can be changed, instead of being chosen. One that can't answer right now
-/// is greyed out and can't be chosen, and so is a favorite that is no longer offered (`gone`).
-/// `sortable`: in the Favorites list, the row has a handle to drag it by (see BRIDGE).
-/// `new_chats`: the favorite new chats start on.
-#[component]
-fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, lang: crate::i18n::Lang, #[props(default)] gone: bool, #[props(default)] sortable: bool, #[props(default)] new_chats: bool) -> Element {
-    let t = |s: &'static str| crate::i18n::tr(lang, s);
-    let class = format!("pick row{}{}", if selected { " on" } else { "" }, if needs.is_some() || gone || !m.available { " locked" } else { "" });
-    rsx! {
-        div { class, style: "padding: 10px 16px", aria_disabled: (gone || !m.available).then_some("true"), "data-model-id": "{m.id}", "data-fav": sortable.then(|| m.id.clone()),
-            div { class: "grow",
-                div { "{m.name}" if !gone && !m.available { {t(" (Unavailable)")} } if new_chats { span { class: "new-chats", {t("New chats")} } } }
-                if !m.provider_label.is_empty() || m.zdr || m.tee {
-                    div { class: if m.provider_label.is_empty() { "provider bare" } else { "provider" },
-                        if !m.provider_label.is_empty() { "{m.provider_label}" }
-                        if m.zdr { span { class: "badge", "ZDR" } }
-                        if m.tee { span { class: "badge", "TEE" } }
-                    }
-                }
-                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { {t("No longer offered")} } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} } }
-            }
-            button { class: "bare star", style: if fav { "color: var(--g)" } else { "" }, if fav { "★" } else { "☆" } }
-            if sortable {
-                button { class: "bare handle", aria_label: "Move {m.name}",
-                    svg { view_box: "0 0 24 24", width: "20", height: "20", path { d: "M4 9h16M4 15h16", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round" } }
-                }
-            }
-        }
-    }
 }
 
 /// What a chat waiting for the private wallet says (`private::REFILLING`).

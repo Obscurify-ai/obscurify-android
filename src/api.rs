@@ -191,8 +191,19 @@ async fn send(signed_in: bool, method: &str, path: &str, body: Option<&Value>, t
         }
     }
     let text = r.text().await.map_err(|e| e.to_string())?;
-    let v = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if (200..300).contains(&status) { Ok((status, v, session)) } else { Err(format!("{status}\u{1}{}", error_text(status, &v, &text))) }
+    if (200..300).contains(&status) {
+        let v = if text.len() > 4096 {
+            tokio::task::spawn_blocking(move || serde_json::from_str(&text).unwrap_or(Value::Null))
+                .await
+                .unwrap_or(Value::Null)
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::Null)
+        };
+        Ok((status, v, session))
+    } else {
+        let v = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Err(format!("{status}\u{1}{}", error_text(status, &v, &text)))
+    }
 }
 
 /// Splits our internal "status\x01message" error into its parts.

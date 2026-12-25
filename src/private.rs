@@ -433,22 +433,33 @@ pub async fn spending() -> Value {
     let s = match g.as_ref() {
         Some(m) => m.spending().await,
         None => {
-            let base = api::base();
-            let spent = tokio::task::spawn_blocking(move || {
+            drop(g);
+            return tokio::task::spawn_blocking(|| {
                 let saved = store::load::<Option<Value>>(STATE_FILE)?;
-                let seed = seed()?;
-                Some((saved.to_string(), seed))
-            }).await.ok().flatten();
-            let Some((saved_str, seed)) = spent else { return Value::Null };
-            match tokio::spawn(async move {
-                match Manager::connect(&base, Seed(seed), Some(&saved_str)).await {
-                    Ok(m) => Some(m.spending().await),
-                    Err(_) => None,
+                let w = saved.get("wallet").filter(|v| !v.is_null())?;
+                let w_json = match w {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let wallet = unlinkable_inference::Wallet::from_json(&w_json).ok()?;
+                let mut spent = wallet.spending().to_vec();
+                let mut prepaid_millicents = wallet.balance_millicents(unlinkable_inference::Family::Paid);
+                for open in wallet.sessions() {
+                    prepaid_millicents += open.left_millicents();
+                    let used = open.funded_millicents - open.left_millicents();
+                    if used > 0 {
+                        spent.push(unlinkable_inference::Spend {
+                            at: open.used_at.max(open.opened_at),
+                            millicents: used,
+                        });
+                    }
                 }
-            }).await.ok().flatten() {
-                Some(s) => s,
-                None => return Value::Null,
-            }
+                Some(json!({ "spent": spent, "prepaid_millicents": prepaid_millicents }))
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
         }
     };
     serde_json::to_value(s).unwrap_or(Value::Null)

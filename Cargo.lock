@@ -5059,7 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "obscurify"
-version = "0.8.86"
+version = "0.8.87"
 dependencies = [
  "aes-gcm",
  "arti-client",

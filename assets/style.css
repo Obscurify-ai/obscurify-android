@@ -80,7 +80,8 @@ a { color: var(--g); text-decoration: none; }
 .plus-wrap { flex: none; margin-bottom: 0; }
 .plus { width: 44px; height: 44px; padding: 0; border: 0; background: transparent; color: var(--m); display: flex; align-items: center; justify-content: center; }
 .plus.open { color: var(--g); }
-.menu-veil { position: fixed; inset: 0; z-index: 4; }
+.menu-veil { display: none; position: fixed; inset: 0; z-index: 4; }
+.menu-veil.open { display: block; }
 .plus-menu { display: none; position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 5; min-width: 220px; padding: 6px; background: #0a0a0a; border: 1px solid var(--l); border-radius: 12px; }
 .plus-menu.open { display: block; }
 .plus-menu .item { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px; border: 0; border-radius: 8px; background: transparent; color: var(--t); font-size: 16px; text-align: left; }
