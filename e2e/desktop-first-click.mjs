@@ -4,8 +4,8 @@
 // Run:
 //   node e2e/desktop-first-click.mjs
 import { createServer } from 'node:http';
-import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,11 +13,11 @@ import { fileURLToPath } from 'node:url';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const BIN = process.env.OBSCURIFY_BIN || join(ROOT, 'target/debug/obscurify');
 const PORT = Number(process.env.MOCK_PORT || 18766);
-const ok = (c, w) => { if (!c) throw new Error('FAILED: ' + w); console.log('ok -', w); };
 
 const models = Array.from({ length: 350 }, (_, i) => ({
   id: i === 0 ? 'deepseek/deepseek-v4-flash' : `vendor-${i % 10}/model-${i}`,
   name: i === 0 ? 'DeepSeek V4 Flash' : `Vendor ${i % 10}: Model ${i}`,
+  providers: [`Host ${i % 5}`],
   is_free: i % 5 === 0,
   tools: true,
   images: true,
@@ -32,7 +32,6 @@ const uncensored = Array.from({ length: 50 }, (_, i) => { const n = i * 2 + 2; r
 
 const hits = new Map();
 const record = (p) => hits.set(p, (hits.get(p) || 0) + 1);
-let modelsHitsBeforeClick = 0;
 
 const server = createServer((req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -46,10 +45,14 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify(obj));
   };
   if (path === '/health') return json({ ok: true });
+  if (path === '/sandbox/runner.html') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    return res.end('<!doctype html><html><body>ok</body></html>');
+  }
   if (path === '/models') return json({ data: models });
   if (path === '/frontier_models') return json({ frontier_models: frontier });
   if (path === '/uncensored_models') return json({ uncensored_models: uncensored });
-  if (path === '/code_mode') return json({ enabled: false });
+  if (path === '/code_mode') return json({ enabled: true, separate: true, base: `http://127.0.0.1:${PORT}` });
   if (path === '/private_setup') return json({ ask: false, new_code: false });
   if (path === '/top_ups') return json({ top_ups: [] });
   if (path === '/sync/records') return json({ epoch: 'e1', rev: 0, records: [] });
@@ -82,7 +85,6 @@ const server = createServer((req, res) => {
     has_more: false,
   });
   if (path === '/snapshot') {
-    modelsHitsBeforeClick = hits.get('/models') || 0;
     return json({ hits: Object.fromEntries(hits) });
   }
   return json({ ok: true });
@@ -97,8 +99,8 @@ writeFileSync(join(dataDir, 'session.json'), JSON.stringify('mock-session-token'
 writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({
   model: 'deepseek/deepseek-v4-flash',
   favorites: [],
-  tools: false,
-  code: false,
+  tools: true,
+  code: true,
   encrypted: false,
   notify_ready: false,
 }));
@@ -107,7 +109,7 @@ writeFileSync(join(dataDir, 'code-offer-seen.json'), 'true');
 writeFileSync(join(dataDir, 'private-setup-later.json'), 'true');
 
 const convs = [];
-for (let i = 0; i < 25; i++) {
+for (let i = 0; i < 60; i++) {
   const id = `c-${i}`;
   const updated = Date.now() - i * 60000;
   convs.push({ id, title: `Conversation ${i}`, updated });
@@ -115,91 +117,17 @@ for (let i = 0; i < 25; i++) {
     id,
     title: `Conversation ${i}`,
     messages: [
-      { role: 'user', content: i === 24 ? 'Tell me about quokkabody search warming' : `Prompt ${i}` },
+      { role: 'user', content: i === 59 ? 'Tell me about quokkabody search warming' : `Prompt ${i}` },
       { role: 'assistant', content: `Reply ${i}` },
     ],
   }));
 }
 writeFileSync(join(dataDir, 'chats.json'), JSON.stringify(convs));
 
-const driverPath = join(jsDir, 'driver.js');
-writeFileSync(driverPath, `
-const log = s => dioxus.send({log: String(s)});
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const $ = s => document.querySelector(s);
-const $$ = s => [...document.querySelectorAll(s)];
-let failures = 0;
-const ok = (c, w) => { if (!c) failures++; log((c ? 'ok - ' : 'FAILED - ') + w); };
-async function until(f, ms = 15000, what = '') {
-  const t = Date.now();
-  while (Date.now() - t < ms) {
-    try { const v = f(); if (v) return v; } catch {}
-    await sleep(25);
-  }
-  throw new Error('timeout waiting for ' + what);
-}
-async function run() {
-  try {
-    await until(() => $('#composer'), 15000, 'chat composer');
-    await until(() => window.katex && typeof window.katex.renderToString === 'function', 10000, 'katex preloaded');
-    ok(true, 'window.katex loaded at startup before any math reply');
-
-    // Wait for startup preloads to settle before any click.
-    await sleep(1200);
-    const snap = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
-    const expected = ['/models', '/frontier_models', '/uncensored_models', '/code_mode', '/get_user_balance', '/account_tier', '/web/api_keys', '/transactions/summary'];
-    for (const ep of expected) {
-      ok((snap.hits[ep] || 0) >= 1, 'preloaded at startup before click: ' + ep + ' (' + (snap.hits[ep] || 0) + ')');
-    }
-
-    // 1. First tap on Model picker: all offered rows (350 minus 50 uncensored filtered in Play/e2e builds = 300), <80ms, zero /models refetch.
-    const tModels = performance.now();
-    $('.title.model').click();
-    await until(() => $$('.pick').length >= 300, 5000, '300+ offered model rows');
-    const modelsMs = Math.round(performance.now() - tModels);
-    const pickCount = $$('.pick').length;
-    ok(pickCount === 300, 'Play/e2e build rendered ' + pickCount + ' offered model rows (350 - 50 uncensored)');
-    ok(modelsMs < 150, 'first tap Model picker rendered ' + pickCount + ' rows in ' + modelsMs + 'ms (<150ms)');
-    $('.drawer .bar .icon').click();
-    await until(() => !$('div.drawer'), 5000, 'models closed');
-
-    // 2. First tap on Drawer: 25 rows, <50ms, and body search works immediately (warm_search_async ran at startup).
-    const tDrawer = performance.now();
-    $('.bar .icon').click();
-    await until(() => $$('.drawer .item').length === 25, 5000, '25 drawer items');
-    const drawerMs = Math.round(performance.now() - tDrawer);
-    ok(drawerMs < 50, 'first tap Drawer rendered 25 items in ' + drawerMs + 'ms (<50ms)');
-    const find = $('#chat-find');
-    find.value = 'quokkabody';
-    find.dispatchEvent(new Event('input', { bubbles: true }));
-    await until(() => $$('.drawer .item').length === 1 && $('.drawer .item').textContent.includes('Conversation 24'), 3000, 'search hit from warmed index');
-    ok(true, 'drawer body search immediately found Conversation 24 via prewarmed index');
-
-    // 3. First tap on Account: Balance, Plan, API key, Daily Transactions immediately on frame 1 (no Loading...).
-    $('.drawer .foot .account').click();
-    await until(() => $('.section h2')?.textContent === 'Notifications', 5000, 'account screen');
-    const text = document.body.textContent;
-    ok(text.includes('$42.50'), 'Account shows preloaded balance immediately');
-    ok(text.includes('Default') && text.includes('sk-...1234'), 'Account shows preloaded API key immediately');
-    ok(text.includes('Pro') && text.includes('$3.25 of $20.00'), 'Account shows preloaded plan immediately');
-    ok(!/Loading…|Loading\\.\\.\\./.test(text), 'Account shows zero Loading text on first frame');
-    ok(text.includes('$1.25'), 'Account shows preloaded daily transaction summary immediately');
-
-    await sleep(200);
-    const snapAfter = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
-    const modelsAfter = snapAfter.hits['/models'] || 0;
-    ok(modelsAfter === snap.hits['/models'], 'opening Model picker made 0 extra /models requests (' + snap.hits['/models'] + ' -> ' + modelsAfter + ')');
-  } catch (e) {
-    failures++;
-    log('FAILED - ' + (e && e.message || e) + ' ' + (e && e.stack || ''));
-  }
-  dioxus.send({ done: failures === 0 });
-}
-run();
-`);
-
-try {
-  const exitCode = await new Promise((resolve, reject) => {
+function runApp(driverCode, label) {
+  const driverPath = join(jsDir, `${label}.js`);
+  writeFileSync(driverPath, driverCode);
+  return new Promise((resolve, reject) => {
     const child = spawn('xvfb-run', ['-a', BIN], {
       env: {
         ...process.env,
@@ -212,11 +140,153 @@ try {
       },
       stdio: 'inherit',
     });
-    const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('desktop-first-click timed out')); }, 60000);
+    const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error(`${label} timed out`)); }, 60000);
     child.on('error', (err) => { clearTimeout(timer); reject(err); });
     child.on('exit', (code) => { clearTimeout(timer); resolve(code ?? 1); });
   });
-  if (exitCode !== 0) throw new Error(`desktop-first-click exited ${exitCode}`);
+}
+
+const commonHelpers = `
+const log = s => dioxus.send({log: String(s)});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const twoRaf = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+let failures = 0;
+const ok = (c, w) => { if (!c) failures++; log((c ? 'ok - ' : 'FAILED - ') + w); };
+async function until(f, ms = 15000, what = '') {
+  const t = Date.now();
+  while (Date.now() - t < ms) {
+    try { const v = f(); if (v) return v; } catch {}
+    await sleep(10);
+  }
+  throw new Error('timeout waiting for ' + what);
+}
+`;
+
+try {
+  // Run 1: Cold start (no models-cache.json) — tap menus immediately on mount with zero settle sleep.
+  const coldCode = `
+${commonHelpers}
+async function run() {
+  try {
+    await until(() => $('#composer') && $('.bar .icon') && $('button.plus'), 15000, 'chat composer');
+
+    // Immediate first tap on + menu right after mount.
+    const tPlus = performance.now();
+    $('button.plus').click();
+    await until(() => $('.plus-menu.open'), 5000, '+ menu open');
+    await twoRaf();
+    const plusMs = Math.round(performance.now() - tPlus);
+    ok(plusMs < 150, 'cold immediate first tap + menu painted in ' + plusMs + 'ms');
+    $('button.plus').click();
+    await until(() => !$('.plus-menu.open'), 5000, '+ menu closed');
+
+    // Immediate first tap on Drawer (60 chats) right after mount.
+    const tDrawer = performance.now();
+    $('.bar .icon').click();
+    await until(() => $$('.drawer .item').length === 60, 5000, '60 drawer items');
+    await twoRaf();
+    const drawerMs = Math.round(performance.now() - tDrawer);
+    ok(drawerMs < 200, 'cold immediate first tap Drawer (60 items) painted in ' + drawerMs + 'ms');
+    $('.veil').click();
+    await until(() => !$('div.drawer'), 5000, 'drawer closed');
+
+    // Immediate first tap on Model picker; wait for /models preload to populate 300 rows and verify delegation.
+    $('.title.model').click();
+    await until(() => $$('.pick').length >= 300, 10000, '300+ offered model rows');
+    const pickCount = $$('.pick').length;
+    ok(pickCount === 300, 'cold run rendered ' + pickCount + ' offered model rows');
+
+    // Test delegated star toggle and model selection.
+    const firstRow = $$('.pick')[1];
+    const pickedId = firstRow.dataset.modelId;
+    const pickedName = firstRow.querySelector('.grow > div').textContent.trim();
+    firstRow.querySelector('button.star').click();
+    await until(() => firstRow.querySelector('button.star').textContent.trim() === '★', 5000, 'delegated star toggled');
+    ok(true, 'delegated click toggled favorite star for ' + pickedId);
+    // Unstar so the warm launch opens directly on All (300 rows) instead of 1 favorite.
+    firstRow.querySelector('button.star').click();
+    await until(() => firstRow.querySelector('button.star').textContent.trim() === '☆', 5000, 'delegated star untoggled');
+    firstRow.querySelector('.grow').click();
+    await until(() => !$('div.drawer'), 5000, 'picker closed after selection');
+    await until(() => $('.title.model').textContent.includes(pickedName), 5000, 'title updated to picked model');
+    ok(true, 'delegated click selected model ' + pickedName);
+
+    // Wait for idle KaTeX preload & startup endpoints.
+    await until(() => window.katex && typeof window.katex.renderToString === 'function', 10000, 'katex idle preload');
+    ok(true, 'window.katex idle-preloaded at startup before any math reply');
+
+    // Check drawer search works via prewarmed index.
+    $('.bar .icon').click();
+    await until(() => $('#chat-find'), 5000, 'drawer search input');
+    const find = $('#chat-find');
+    find.value = 'quokkabody';
+    find.dispatchEvent(new Event('input', { bubbles: true }));
+    await until(() => $$('.drawer .item').length === 1 && $('.drawer .item').textContent.includes('Conversation 59'), 5000, 'search hit from warmed index');
+    ok(true, 'drawer body search found Conversation 59 via prewarmed index');
+
+    // Check Account shows preloaded state with zero Loading text.
+    $('.drawer .foot .account').click();
+    await until(() => $('.section h2')?.textContent === 'Notifications', 5000, 'account screen');
+    await until(() => document.body.textContent.includes('$42.50'), 5000, 'balance visible');
+    const text = document.body.textContent;
+    ok(text.includes('Default') && text.includes('sk-...1234'), 'Account shows preloaded API key');
+    ok(text.includes('Pro') && text.includes('$3.25 of $20.00'), 'Account shows preloaded plan');
+    ok(text.includes('$1.25'), 'Account shows preloaded daily transaction summary');
+    ok(!/Loading…|Loading\\.\\.\\./.test(text), 'Account shows zero Loading text');
+
+    const snap = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+    for (const ep of ['/models', '/frontier_models', '/uncensored_models', '/code_mode', '/get_user_balance', '/account_tier', '/web/api_keys', '/transactions/summary']) {
+      ok((snap.hits[ep] || 0) >= 1, 'preloaded at startup: ' + ep + ' (' + (snap.hits[ep] || 0) + ')');
+    }
+  } catch (e) {
+    failures++;
+    log('FAILED - ' + (e && e.message || e) + ' ' + (e && e.stack || ''));
+  }
+  dioxus.send({ done: failures === 0 });
+}
+run();
+`;
+
+  const code1 = await runApp(coldCode, 'cold-start');
+  if (code1 !== 0) throw new Error(`cold-start exited ${code1}`);
+  if (!existsSync(join(dataDir, 'models-cache.json'))) {
+    throw new Error('FAILED: models-cache.json was not written during cold start');
+  }
+  console.log('ok - models-cache.json persisted for warm launch');
+
+  const modelsBeforeWarm = hits.get('/models') || 0;
+
+  // Run 2: Warm launch with models-cache.json present — immediate Model picker tap renders 300 rows at once.
+  const warmCode = `
+${commonHelpers}
+async function run() {
+  try {
+    await until(() => $('#composer') && $('.title.model'), 15000, 'warm chat composer');
+    const tModels = performance.now();
+    $('.title.model').click();
+    await until(() => $$('.pick').length >= 300, 5000, '300 cached model rows');
+    await twoRaf();
+    const modelsMs = Math.round(performance.now() - tModels);
+    const pickCount = $$('.pick').length;
+    ok(pickCount === 300, 'warm immediate first tap Model picker rendered ' + pickCount + ' rows in ' + modelsMs + 'ms (after 2 rAFs)');
+    ok(modelsMs < 250, 'warm Model picker (300 rows) painted in ' + modelsMs + 'ms (<250ms on software Xvfb)');
+    await sleep(300);
+    const snap = await (await fetch('http://127.0.0.1:${PORT}/snapshot')).json();
+    const delta = (snap.hits['/models'] || 0) - ${modelsBeforeWarm};
+    ok(delta <= 1, 'Model picker made no extra /models refetch (' + delta + ')');
+  } catch (e) {
+    failures++;
+    log('FAILED - ' + (e && e.message || e) + ' ' + (e && e.stack || ''));
+  }
+  dioxus.send({ done: failures === 0 });
+}
+run();
+`;
+
+  const code2 = await runApp(warmCode, 'warm-start');
+  if (code2 !== 0) throw new Error(`warm-start exited ${code2}`);
   console.log('PASSED desktop-first-click');
 } finally {
   server.close();

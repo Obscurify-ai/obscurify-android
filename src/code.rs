@@ -314,8 +314,7 @@ async fn next(rx: &mut UnboundedReceiver<Value>, ms: u32) -> Option<Value> {
     }
 }
 
-/// Prewarms the locked Code Mode sandbox WebView once at startup when Code Mode is on and Tor is off.
-pub fn prewarm(app: App) {
+fn prewarm_with_delay(app: App, delay_ms: u32) {
     if code_blocked() || READY.load(Ordering::SeqCst) {
         return;
     }
@@ -328,9 +327,36 @@ pub fn prewarm(app: App) {
     if prev != 0 && now - prev < 15_000 {
         return;
     }
-    PREWARM_AT.store(now, Ordering::SeqCst);
-    start(&cfg.base);
+    crate::bg(async move {
+        if delay_ms > 0 {
+            sleep(delay_ms).await;
+        }
+        while *app.overlay.peek() != crate::Overlay::None {
+            sleep(250).await;
+        }
+        if code_blocked() || READY.load(Ordering::SeqCst) {
+            return;
+        }
+        let cfg = app.code.peek().clone();
+        if !cfg.enabled || !code_on(&app) || cfg.base.is_empty() {
+            return;
+        }
+        let now = crate::store::now();
+        let prev = PREWARM_AT.load(Ordering::SeqCst);
+        if prev != 0 && now - prev < 15_000 {
+            return;
+        }
+        PREWARM_AT.store(now, Ordering::SeqCst);
+        start(&cfg.base);
+    });
 }
+
+/// Prewarms the locked Code Mode sandbox WebView after the startup tap window (and never while an
+/// overlay menu is open or Tor is active).
+pub fn prewarm(app: App) { prewarm_with_delay(app, 2500); }
+
+/// Prewarms immediately when the user focuses the composer (still skipping Tor and open overlays).
+pub fn prewarm_now(app: App) { prewarm_with_delay(app, 0); }
 
 /// Starts the sandbox if it isn't running and waits for it to be ready.
 async fn ensure(rx: &mut UnboundedReceiver<Value>, base: &str, app: App, chat: &str, stop: &(dyn Fn() -> bool + Sync)) -> Result<(), String> {

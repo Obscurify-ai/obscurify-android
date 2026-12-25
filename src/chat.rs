@@ -2007,12 +2007,78 @@ fn LiveMsgView() -> Element {
 }
 
 #[component]
+fn OverlayHost() -> Element {
+    let app = use_context::<App>();
+    match *app.overlay.read() {
+        Overlay::Drawer => rsx! { Drawer {} },
+        Overlay::Models => rsx! { Models {} },
+        Overlay::None => rsx! {},
+    }
+}
+
+#[component]
+fn PlusMenu(code_enabled: bool, capable: bool, tools_able: bool, separate: bool, tools_on: bool, code_on: bool, encrypted: bool, tor_on: bool) -> Element {
+    let mut app = use_context::<App>();
+    let mut menu = use_signal(|| false);
+    rsx! {
+        if *menu.read() {
+            div { class: "menu-veil", onclick: move |_| menu.set(false) }
+        }
+        div { class: "plus-wrap",
+            button { class: if *menu.read() { "plus open" } else { "plus" }, aria_label: "Attach, tools and code", aria_expanded: "{menu}",
+                onclick: move |_| { let v = !*menu.peek(); menu.set(v) },
+                svg { view_box: "0 0 24 24", width: "22", height: "22",
+                    path { d: "M12 5v14M5 12h14", fill: "none", stroke: "currentColor", stroke_width: "2.2", stroke_linecap: "round" }
+                }
+            }
+            div { class: if *menu.read() { "plus-menu open" } else { "plus-menu" }, role: "menu",
+                // Any file or photo; the app tells which (see BRIDGE in main.rs).
+                button { class: "item attach", role: "menuitem", onclick: move |_| menu.set(false),
+                    svg { view_box: "0 0 24 24", width: "20", height: "20",
+                        path { d: "M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
+                    }
+                    span { class: "label", "Attach files" }
+                }
+                // Tools and Code on or off; the menu stays open to show the change.
+                if code_enabled {
+                    button { class: if !tools_able { "item tools-switch na" } else if tools_on { "item tools-switch on" } else { "item tools-switch" },
+                        role: "switch", aria_checked: "{tools_able && tools_on}", aria_disabled: "{!tools_able}",
+                        onclick: move |_| {
+                            if !tools_able { app.say(if encrypted && capable { "Encrypted chats can't use tools" } else { "This model can't use tools" }); return }
+                            let v = !app.settings.peek().tools; app.settings.write().tools = v; app.save_settings()
+                        },
+                        svg { view_box: "0 0 24 24", width: "20", height: "20",
+                            path { d: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
+                        }
+                        span { class: "label", "Tools" }
+                        span { class: "switch" }
+                    }
+                    if separate {
+                        button { class: if !capable || tor_on { "item code-switch na" } else if code_on { "item code-switch on" } else { "item code-switch" },
+                            role: "switch", aria_checked: "{capable && code_on}", aria_disabled: "{!capable || tor_on}",
+                            onclick: move |_| {
+                                if !capable { app.say("This model can't run code"); return }
+                                if tor_on { app.say(crate::code::TOR_NO_CODE); return }
+                                let v = !app.settings.peek().code; app.settings.write().code = v; app.save_settings()
+                            },
+                            svg { view_box: "0 0 24 24", width: "20", height: "20",
+                                path { d: "m8 7-5 5 5 5M16 7l5 5-5 5", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
+                            }
+                            span { class: "label", "Code" }
+                            span { class: "switch" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub fn ChatView() -> Element {
     let mut app = use_context::<App>();
     let draft = use_signal(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
     let mut has_text = use_signal(|| false);
-    // The + menu in the message box (Attach files, Tools, Code), as on the web.
-    let mut menu = use_signal(|| false);
     let conv_id = use_memo(move || app.conv.read().id.clone());
     let is_temp = use_memo(move || app.conv.read().temp);
     let cid = conv_id();
@@ -2023,7 +2089,8 @@ pub fn ChatView() -> Element {
     // (api::ENCRYPTED_SERVER_TOOLS), unless they run in the sealed VM (code::sealed_on): else the
     // Tools switch shows off and says why.
     let encrypted = app.settings.read().encrypted && api::has_session();
-    let capable = app.code.read().enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
+    let code_enabled = app.code.read().enabled;
+    let capable = code_enabled && app.models.read().iter().find(|m| m.id == model).is_none_or(|m| m.tools);
     let tools_able = capable && !(encrypted && crate::code::server_tools_off(&app));
     // `settings` and `code` are read above and below, so the view follows the switches.
     let separate = app.code.read().separate;
@@ -2107,9 +2174,6 @@ pub fn ChatView() -> Element {
                         }
                     }
                 }
-                if *menu.read() {
-                    div { class: "menu-veil", onclick: move |_| menu.set(false) }
-                }
                 div { class: "line",
                     textarea { id: "composer", rows: 1, placeholder: if is_temp() { "Temporary chat" } else { "Message" }, oninput: move |e| {
                         let v = e.value();
@@ -2117,53 +2181,7 @@ pub fn ChatView() -> Element {
                         *draft.peek().borrow_mut() = v;
                         if *has_text.peek() != nonempty { has_text.set(nonempty); }
                     } }
-                    div { class: "plus-wrap",
-                        button { class: if *menu.read() { "plus open" } else { "plus" }, aria_label: "Attach, tools and code", aria_expanded: "{menu}",
-                            onclick: move |_| { let v = !*menu.peek(); menu.set(v) },
-                            svg { view_box: "0 0 24 24", width: "22", height: "22",
-                                path { d: "M12 5v14M5 12h14", fill: "none", stroke: "currentColor", stroke_width: "2.2", stroke_linecap: "round" }
-                            }
-                        }
-                        div { class: if *menu.read() { "plus-menu open" } else { "plus-menu" }, role: "menu",
-                            // Any file or photo; the app tells which (see BRIDGE in main.rs).
-                            button { class: "item attach", role: "menuitem", onclick: move |_| menu.set(false),
-                                svg { view_box: "0 0 24 24", width: "20", height: "20",
-                                    path { d: "M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
-                                }
-                                span { class: "label", "Attach files" }
-                            }
-                            // Tools and Code on or off; the menu stays open to show the change.
-                            if app.code.read().enabled {
-                                button { class: if !tools_able { "item tools-switch na" } else if tools_on { "item tools-switch on" } else { "item tools-switch" },
-                                    role: "switch", aria_checked: "{tools_able && tools_on}", aria_disabled: "{!tools_able}",
-                                    onclick: move |_| {
-                                        if !tools_able { app.say(if encrypted && capable { "Encrypted chats can't use tools" } else { "This model can't use tools" }); return }
-                                        let v = !app.settings.peek().tools; app.settings.write().tools = v; app.save_settings()
-                                    },
-                                    svg { view_box: "0 0 24 24", width: "20", height: "20",
-                                        path { d: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
-                                    }
-                                    span { class: "label", "Tools" }
-                                    span { class: "switch" }
-                                }
-                                if separate {
-                                    button { class: if !capable || tor_on { "item code-switch na" } else if code_on { "item code-switch on" } else { "item code-switch" },
-                                        role: "switch", aria_checked: "{capable && code_on}", aria_disabled: "{!capable || tor_on}",
-                                        onclick: move |_| {
-                                            if !capable { app.say("This model can't run code"); return }
-                                            if tor_on { app.say(crate::code::TOR_NO_CODE); return }
-                                            let v = !app.settings.peek().code; app.settings.write().code = v; app.save_settings()
-                                        },
-                                        svg { view_box: "0 0 24 24", width: "20", height: "20",
-                                            path { d: "m8 7-5 5 5 5M16 7l5 5-5 5", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round" }
-                                        }
-                                        span { class: "label", "Code" }
-                                        span { class: "switch" }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    PlusMenu { code_enabled, capable, tools_able, separate, tools_on, code_on, encrypted, tor_on }
                     if streaming {
                         button { class: "send stop", aria_label: "Stop", onclick: move |_| { let id = app.conv.peek().id.clone(); stop_chat(app, &id); },
                             svg { view_box: "0 0 24 24", width: "18", height: "18", rect { x: "5", y: "5", width: "14", height: "14", rx: "2", fill: "currentColor" } }
@@ -2178,11 +2196,7 @@ pub fn ChatView() -> Element {
                 }
             }
         }
-        match *app.overlay.read() {
-            Overlay::Drawer => rsx! { Drawer {} },
-            Overlay::Models => rsx! { Models {} },
-            Overlay::None => rsx! {},
-        }
+        OverlayHost {}
         if *consent.read() || *ASK_CONSENT.read() {
             div { class: "veil" }
             div { class: "sheet consent",
@@ -3004,6 +3018,10 @@ pub fn note_models_checked() {
     MODELS_CHECKED_AT.store(store::now(), std::sync::atomic::Ordering::SeqCst);
 }
 
+pub fn reset_models_checked() {
+    MODELS_CHECKED_AT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Precomputes category, privacy, access, and price labels once per catalog update so opening the
 /// model picker never runs glob patterns or formatting across hundreds of rows.
 pub(crate) fn refresh_model_flags(models: &mut [Model], frontier: &[String], uncensored: &[String]) {
@@ -3217,6 +3235,42 @@ fn Models() -> Element {
     }
 }
 
+pub fn toggle_favorite_model(mut app: App, id: &str) {
+    let mut s = app.settings.write();
+    if let Some(i) = s.favorites.iter().position(|f| f == id) {
+        s.favorites.remove(i);
+    } else {
+        s.favorites.push(id.to_string());
+    }
+    drop(s);
+    app.save_settings();
+}
+
+pub fn pick_model_row(mut app: App, id: &str) {
+    let found = app.models.peek().iter().find(|m| m.id == id).cloned();
+    let Some(m) = found else {
+        if app.settings.peek().favorites.iter().any(|f| f == id) {
+            app.say("This model is no longer offered");
+        }
+        return;
+    };
+    if let Some(plan) = needs_plan_for(&m, *app.access.peek()) {
+        if PLAY && !crate::web_upgrade_allowed() {
+            return app.say(lock_sentence(&m.name, plan));
+        }
+        app.say(lock_sentence(&m.name, plan));
+        app.overlay.set(Overlay::None);
+        app.screen.set(Screen::Account);
+        return;
+    }
+    if !m.available {
+        return app.say(format!("{} is unavailable right now", m.name));
+    }
+    app.settings.write().model = m.id;
+    app.save_settings();
+    app.overlay.set(Overlay::None);
+}
+
 /// A model in the picker. One the plan doesn't include (`needs` names the plan it needs) opens
 /// Account, where the plan can be changed, instead of being chosen. One that can't answer right now
 /// is greyed out and can't be chosen, and so is a favorite that is no longer offered (`gone`).
@@ -3224,24 +3278,10 @@ fn Models() -> Element {
 /// `new_chats`: the favorite new chats start on.
 #[component]
 fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[props(default)] gone: bool, #[props(default)] sortable: bool, #[props(default)] new_chats: bool) -> Element {
-    let mut app = use_context::<App>();
     let class = format!("pick row{}{}", if selected { " on" } else { "" }, if needs.is_some() || gone || !m.available { " locked" } else { "" });
     rsx! {
-        div { class, style: "padding: 10px 16px", aria_disabled: (gone || !m.available).then_some("true"), "data-fav": sortable.then(|| m.id.clone()),
-            div { class: "grow", onclick: { let m = m.clone(); move |_| {
-                    if let Some(plan) = needs {
-                        if PLAY && !crate::web_upgrade_allowed() { return app.say(lock_sentence(&m.name, plan)) }
-                        app.say(lock_sentence(&m.name, plan));
-                        app.overlay.set(Overlay::None);
-                        app.screen.set(Screen::Account);
-                        return;
-                    }
-                    if gone { return app.say("This model is no longer offered") }
-                    if !m.available { return app.say(format!("{} is unavailable right now", m.name)) }
-                    app.settings.write().model = m.id.clone();
-                    app.save_settings();
-                    app.overlay.set(Overlay::None);
-                } },
+        div { class, style: "padding: 10px 16px", aria_disabled: (gone || !m.available).then_some("true"), "data-model-id": "{m.id}", "data-fav": sortable.then(|| m.id.clone()),
+            div { class: "grow",
                 div { "{m.name}" if !gone && !m.available { " (Unavailable)" } if new_chats { span { class: "new-chats", "New chats" } } }
                 if !m.provider_label.is_empty() || m.zdr || m.tee {
                     div { class: if m.provider_label.is_empty() { "provider bare" } else { "provider" },
@@ -3252,13 +3292,7 @@ fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[
                 }
                 div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} } }
             }
-            button { class: "bare star", style: if fav { "color: var(--g)" } else { "" },
-                onclick: { let id = m.id.clone(); move |_| {
-                    let mut s = app.settings.write();
-                    if let Some(i) = s.favorites.iter().position(|f| f == &id) { s.favorites.remove(i); } else { s.favorites.push(id.clone()) }
-                    drop(s);
-                    app.save_settings();
-                } }, if fav { "★" } else { "☆" } }
+            button { class: "bare star", style: if fav { "color: var(--g)" } else { "" }, if fav { "★" } else { "☆" } }
             if sortable {
                 button { class: "bare handle", aria_label: "Move {m.name}",
                     svg { view_box: "0 0 24 24", width: "20", height: "20", path { d: "M4 9h16M4 15h16", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round" } }

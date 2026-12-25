@@ -105,7 +105,7 @@ a { color: var(--g); text-decoration: none; }
 .sheet h2 { margin: 0; }
 .row.end { justify-content: flex-end; gap: 10px; }
 .drawer { position: fixed; top: 0; bottom: 0; left: 0; width: 84%; max-width: 360px; background: #000; border-right: 1px solid var(--l); z-index: 11; display: flex; flex-direction: column; }
-.drawer .item { padding: 12px 16px; border-bottom: 1px solid var(--l); display: flex; gap: 8px; align-items: center; contain: layout style; }
+.drawer .item { padding: 12px 16px; border-bottom: 1px solid var(--l); display: flex; gap: 8px; align-items: center; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 60px; }
 .drawer .item .grow { flex: 1; min-width: 0; overflow: hidden; }
 .drawer .item .item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drawer .item .snip { display: block; font-size: 12px; color: var(--m); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
@@ -134,7 +134,7 @@ a { color: var(--g); text-decoration: none; }
 
 /* model picker */
 .search { margin: 8px 12px; padding: 10px 12px; width: calc(100% - 24px); }
-.pick { padding: 12px 16px; border-bottom: 1px solid var(--l); contain: layout style; }
+.pick { padding: 12px 16px; border-bottom: 1px solid var(--l); contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 64px; }
 [data-sorting] > .pick { transition: transform .14s; }
 .pick.on { color: var(--g); }
 .pick .provider { font-size: 12px; color: var(--m); margin-top: 1px; }

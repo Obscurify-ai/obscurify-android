@@ -1,0 +1,1 @@
+Open the menu, + menu, and model picker instantly on first tap: move KaTeX loading, catalog parsing, Code Mode prewarming, and private wallet reads off the startup UI path, cache the model list locally, and decouple menu rendering from the chat view.

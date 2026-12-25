@@ -433,11 +433,21 @@ pub async fn spending() -> Value {
     let s = match g.as_ref() {
         Some(m) => m.spending().await,
         None => {
-            let Some(saved) = store::load::<Option<Value>>(STATE_FILE) else { return Value::Null };
-            let Some(seed) = seed() else { return Value::Null };
-            match Manager::connect(&api::base(), Seed(seed), Some(&saved.to_string())).await {
-                Ok(m) => m.spending().await,
-                Err(_) => return Value::Null,
+            let base = api::base();
+            let spent = tokio::task::spawn_blocking(move || {
+                let saved = store::load::<Option<Value>>(STATE_FILE)?;
+                let seed = seed()?;
+                Some((saved.to_string(), seed))
+            }).await.ok().flatten();
+            let Some((saved_str, seed)) = spent else { return Value::Null };
+            match tokio::spawn(async move {
+                match Manager::connect(&base, Seed(seed), Some(&saved_str)).await {
+                    Ok(m) => Some(m.spending().await),
+                    Err(_) => None,
+                }
+            }).await.ok().flatten() {
+                Some(s) => s,
+                None => return Value::Null,
             }
         }
     };

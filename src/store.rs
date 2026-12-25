@@ -41,7 +41,7 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
 /// could be restored onto another phone already signed in), and the chats themselves (Tony, 2026-11-23).
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub const NOT_BACKED_UP: &[&str] =
-    &["session.json", "unlinkable-seed.json", "unlinkable-state.json", "sync-seed.json", "chats.json", "pending.json", "search-vectors.bin"];
+    &["session.json", "unlinkable-seed.json", "unlinkable-state.json", "sync-seed.json", "chats.json", "pending.json", "search-vectors.bin", "models-cache.json"];
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 fn not_backed_up(name: &str) -> bool {

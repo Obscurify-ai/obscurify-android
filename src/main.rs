@@ -37,15 +37,28 @@ const CSS: &str = include_str!("../assets/style.css");
 const KATEX_JS: &str = include_str!("../assets/katex/katex.min.js");
 const KATEX_CSS: &str = include_str!("../assets/katex/katex.css");
 
-fn load_katex() {
-    let text = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    js(&format!(
-        "if (!window.katex) {{ const st = document.createElement('style'); st.textContent = {}; document.head.appendChild(st); \
-         const sc = document.createElement('script'); sc.textContent = {}; document.head.appendChild(sc); }} \
-         window.obsTypeset && obsTypeset();",
-        text(KATEX_CSS),
-        text(KATEX_JS)
-    ));
+fn schedule_katex(immediate: bool) {
+    let task = tokio::task::spawn_blocking(|| {
+        static PAYLOAD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PAYLOAD.get_or_init(|| {
+            let text = |s: &str| serde_json::to_string(s).unwrap_or_default();
+            format!(
+                "window.__obsLoadKatexNow = () => {{ if (!window.katex) {{ const st = document.createElement('style'); st.textContent = {}; document.head.appendChild(st); const sc = document.createElement('script'); sc.textContent = {}; document.head.appendChild(sc); }} window.obsTypeset && obsTypeset(); }};",
+                text(KATEX_CSS),
+                text(KATEX_JS),
+            )
+        }).clone()
+    });
+    bg(async move {
+        if let Ok(code) = task.await {
+            let trigger = if immediate {
+                "window.__obsLoadKatexNow && window.__obsLoadKatexNow();"
+            } else {
+                "if (!window.katex) { const run = () => window.__obsLoadKatexNow && window.__obsLoadKatexNow(); if (typeof requestIdleCallback === 'function') requestIdleCallback(run, {timeout: 1200}); else setTimeout(run, 300); }"
+            };
+            js(&format!("if (!window.__obsLoadKatexNow) {{ {code} }} {trigger}"));
+        }
+    });
 }
 /// The model guests chat with: the server's guest model (`DEFAULT_FREE_MODEL`). The server still answers
 /// guests who ask for an older one with this one, so an older app works but names the wrong model.
@@ -304,8 +317,26 @@ const syncDom = () => {
   const root = document.getElementById('msgs') || document;
   if (!root.querySelector('span.math-tex:not([data-typeset])')) return;
   if (window.katex) obsTypeset();
+  else if (window.__obsLoadKatexNow) window.__obsLoadKatexNow();
   else if (!mathAsked) { mathAsked = true; dioxus.send({katex: true}); }
 };
+// Single delegated click listener for model picker rows so mounting 350+ rows creates 0 per-row IPC closures.
+document.addEventListener('click', e => {
+  const star = e.target.closest('.pick button.star');
+  if (star) {
+    const row = star.closest('.pick');
+    if (row?.dataset.modelId) dioxus.send({model_star: row.dataset.modelId});
+    return;
+  }
+  const grow = e.target.closest('.pick .grow');
+  if (grow) {
+    const row = grow.closest('.pick');
+    if (row?.dataset.modelId) dioxus.send({model_pick: row.dataset.modelId});
+  }
+});
+document.addEventListener('focusin', e => {
+  if (e.target && e.target.id === 'composer') dioxus.send({composer_focus: true});
+});
 const scheduleSyncDom = () => {
   if (syncRaf) return;
   syncRaf = requestAnimationFrame(() => { syncRaf = 0; syncDom(); });
@@ -401,7 +432,8 @@ impl Default for Settings {
     fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false, notify_ready: true } }
 }
 
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Model {
     id: String,
     name: String,
@@ -427,6 +459,16 @@ struct Model {
     zdr: bool,
     tee: bool,
     price_label: String,
+}
+
+const MODELS_CACHE_FILE: &str = "models-cache.json";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct CachedCatalog {
+    models: Vec<Model>,
+    frontier: Vec<String>,
+    uncensored: Vec<String>,
 }
 
 /// What the account's plan lets it chat with, from `/account_tier`.
@@ -824,6 +866,8 @@ fn Root() -> Element {
     use_hook(|| {
         store::remove("account.json"); // 0.2.0 kept the number; the app only keeps the session now
         bg(async {
+            // Leave the startup first-tap window clear; sending a message starts private sessions on demand.
+            sleep(2000).await;
             loop {
                 private::tick().await;
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -890,7 +934,25 @@ fn Root() -> Element {
             app.refresh_top_ups();
             app.preload_account();
         }
+        // Hydrate cached model catalog immediately off the UI thread so cold-start taps show rows at once.
+        bg(async move {
+            let mut app = app;
+            if let Ok(cached) = tokio::task::spawn_blocking(|| store::load::<CachedCatalog>(MODELS_CACHE_FILE)).await
+                && !cached.models.is_empty()
+                && app.models.peek().is_empty()
+            {
+                if app.frontier.peek().is_empty() && !cached.frontier.is_empty() {
+                    app.frontier.set(cached.frontier);
+                }
+                if app.uncensored.peek().is_empty() && !cached.uncensored.is_empty() {
+                    app.uncensored.set(cached.uncensored);
+                }
+                app.models.set(cached.models);
+                chat::open_on_plan_default(app);
+            }
+        });
         let list = |v: &Value, k: &str| v[k].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect::<Vec<_>>();
+        chat::note_models_checked();
         let (models_res, frontier_res, uncensored_res, ()) = tokio::join!(
             api::public("GET", "/models", None),
             api::public("GET", "/frontier_models", None),
@@ -902,60 +964,73 @@ fn Root() -> Element {
         if !frontier.is_empty() { app.frontier.set(frontier.clone()); }
         if !uncensored.is_empty() { app.uncensored.set(uncensored.clone()); }
         if let Ok(v) = models_res {
-            // Decision models answer typed questions through the API; they can't chat.
-            let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
-                let id: String = m["id"].as_str().unwrap_or("").into();
-                let raw_name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
-                let providers: Vec<String> = m["providers"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let name = chat::strip_host_label(&raw_name, &providers);
-                let provider_name = providers
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| chat::provider_of(&raw_name, &id));
-                let provider_label = chat::format_providers_label(&providers);
-                let search_lower = format!("{name}\n{id}\n{}", providers.join(" ")).to_lowercase();
-                Model {
-                    id,
-                    name,
-                    request: m["pricing"]["request"].as_f64().unwrap_or_default(),
-                    free: m["is_free"].as_bool().unwrap_or_else(|| {
-                        ["prompt", "completion", "request", "image"].iter()
-                            .all(|key| m["pricing"][*key].as_f64().unwrap_or_default() == 0.0)
-                    }),
-                    prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
-                    completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
-                    tools: m["tools"].as_bool().unwrap_or(true),
-                    // Takes images; a server from before the field says nothing: assume it does.
-                    images: m["images"].as_bool().unwrap_or(true),
-                    // Can answer right now; the picker greys out one that can't.
-                    available: m["available"].as_bool().unwrap_or(true),
-                    context: m["context_length"].as_u64().unwrap_or(0),
-                    // Specialist use cases (Writing, Security, ...) the server tags models with.
-                    categories: m["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect(),
-                    // Takes end-to-end encrypted requests (Encrypted).
-                    e2ee: m["e2ee"] == true,
-                    // When it was first listed; the picker shows the newest first.
-                    created: m["created"].as_i64().unwrap_or(0),
-                    search_lower,
-                    provider_name,
-                    providers,
-                    provider_label,
-                    ..Default::default()
-                }
-            }).collect();
-            models.sort_by_key(|m| (std::cmp::Reverse(m.created), m.name.to_lowercase()));
-            models.retain(|m| chat::offered(m, &uncensored));
-            chat::refresh_model_flags(&mut models, &frontier, &uncensored);
-            chat::note_models_checked();
-            app.models.set(models);
-            chat::open_on_plan_default(app);
+            let fr_bg = frontier.clone();
+            let un_bg = uncensored.clone();
+            if let Ok(models) = tokio::task::spawn_blocking(move || {
+                // Decision models answer typed questions through the API; they can't chat.
+                let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
+                    let id: String = m["id"].as_str().unwrap_or("").into();
+                    let raw_name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
+                    let providers: Vec<String> = m["providers"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let name = chat::strip_host_label(&raw_name, &providers);
+                    let provider_name = providers
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| chat::provider_of(&raw_name, &id));
+                    let provider_label = chat::format_providers_label(&providers);
+                    let search_lower = format!("{name}\n{id}\n{}", providers.join(" ")).to_lowercase();
+                    Model {
+                        id,
+                        name,
+                        request: m["pricing"]["request"].as_f64().unwrap_or_default(),
+                        free: m["is_free"].as_bool().unwrap_or_else(|| {
+                            ["prompt", "completion", "request", "image"].iter()
+                                .all(|key| m["pricing"][*key].as_f64().unwrap_or_default() == 0.0)
+                        }),
+                        prompt: m["pricing"]["prompt"].as_f64().unwrap_or(0.0),
+                        completion: m["pricing"]["completion"].as_f64().unwrap_or(0.0),
+                        tools: m["tools"].as_bool().unwrap_or(true),
+                        // Takes images; a server from before the field says nothing: assume it does.
+                        images: m["images"].as_bool().unwrap_or(true),
+                        // Can answer right now; the picker greys out one that can't.
+                        available: m["available"].as_bool().unwrap_or(true),
+                        context: m["context_length"].as_u64().unwrap_or(0),
+                        // Specialist use cases (Writing, Security, ...) the server tags models with.
+                        categories: m["categories"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect(),
+                        // Takes end-to-end encrypted requests (Encrypted).
+                        e2ee: m["e2ee"] == true,
+                        // When it was first listed; the picker shows the newest first.
+                        created: m["created"].as_i64().unwrap_or(0),
+                        search_lower,
+                        provider_name,
+                        providers,
+                        provider_label,
+                        ..Default::default()
+                    }
+                }).collect();
+                models.sort_by_key(|m| (std::cmp::Reverse(m.created), m.name.to_lowercase()));
+                models.retain(|m| chat::offered(m, &un_bg));
+                chat::refresh_model_flags(&mut models, &fr_bg, &un_bg);
+                store::save(MODELS_CACHE_FILE, &CachedCatalog {
+                    models: models.clone(),
+                    frontier: fr_bg,
+                    uncensored: un_bg,
+                });
+                models
+            }).await {
+                chat::note_models_checked();
+                app.models.set(models);
+                chat::open_on_plan_default(app);
+            }
+        } else {
+            chat::reset_models_checked();
         }
         // An answer the app was writing when it closed: the server finished it; show it.
         if *app.screen.peek() == Screen::Chat {
@@ -1012,12 +1087,18 @@ fn Root() -> Element {
     use_future(move || async move {
         let mut app = app;
         let mut e = document::eval(&format!("{BRIDGE_IOS}{BRIDGE}"));
-        load_katex();
+        schedule_katex(false);
         while let Ok(v) = e.recv::<Value>().await {
             if let Some(s) = v["sandbox"].as_str() {
                 code::on_sandbox(s)
             } else if v["katex"] == true {
-                load_katex()
+                schedule_katex(true)
+            } else if let Some(id) = v["model_star"].as_str() {
+                chat::toggle_favorite_model(app, id)
+            } else if let Some(id) = v["model_pick"].as_str() {
+                chat::pick_model_row(app, id)
+            } else if v["composer_focus"] == true {
+                code::prewarm_now(app)
             } else if let Some(url) = v["link"].as_str() {
                 open_url(url)
             } else if v["back"] == true {
