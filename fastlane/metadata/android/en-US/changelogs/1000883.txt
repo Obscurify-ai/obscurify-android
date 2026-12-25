@@ -1,0 +1,1 @@
+Show hosting providers on their own line in the model picker instead of parentheses after the model name, and filter provider chips by actual hosting providers.

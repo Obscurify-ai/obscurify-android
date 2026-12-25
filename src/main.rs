@@ -418,6 +418,8 @@ struct Model {
     available: bool,
     search_lower: String,
     provider_name: String,
+    providers: Vec<String>,
+    provider_label: String,
     is_cheap: bool,
     is_reasoning: bool,
     is_frontier: bool,
@@ -903,9 +905,22 @@ fn Root() -> Element {
             // Decision models answer typed questions through the API; they can't chat.
             let mut models: Vec<Model> = v["data"].as_array().into_iter().flatten().filter(|m| m["decisions"] != true).map(|m| {
                 let id: String = m["id"].as_str().unwrap_or("").into();
-                let name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
-                let search_lower = format!("{name}\n{id}").to_lowercase();
-                let provider_name = chat::provider_of(&name, &id);
+                let raw_name: String = m["name"].as_str().or(m["id"].as_str()).unwrap_or("").into();
+                let providers: Vec<String> = m["providers"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let name = chat::strip_host_label(&raw_name, &providers);
+                let provider_name = providers
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| chat::provider_of(&raw_name, &id));
+                let provider_label = chat::format_providers_label(&providers);
+                let search_lower = format!("{name}\n{id}\n{}", providers.join(" ")).to_lowercase();
                 Model {
                     id,
                     name,
@@ -930,6 +945,8 @@ fn Root() -> Element {
                     created: m["created"].as_i64().unwrap_or(0),
                     search_lower,
                     provider_name,
+                    providers,
+                    provider_label,
                     ..Default::default()
                 }
             }).collect();

@@ -1850,16 +1850,103 @@ fn per_million(m: &Model) -> String {
     if m.tools { price } else { format!("{price} · no tools") }
 }
 
-/// Who makes a model: "Anthropic" from "Anthropic: Claude Opus 5".
+/// Who makes a model: fallback for servers from before `/v1/models` carried `providers`.
 pub(crate) fn provider_of(name: &str, id: &str) -> String {
     name.split_once(": ").map_or_else(|| id.split('/').next().unwrap_or("").to_string(), |(p, _)| p.to_string())
 }
 
+fn slug_norm(s: &str) -> String {
+    s.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() < suffix.len() { return None; }
+    let start = s.len() - suffix.len();
+    (s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)).then_some(&s[..start])
+}
+
+fn host_matches_paren_item(item: &str, host: &str) -> bool {
+    let item = item.trim();
+    let host = host.trim();
+    if item.is_empty() || host.is_empty() { return false; }
+    if item.eq_ignore_ascii_case(host) { return true; }
+    let a = slug_norm(item);
+    let b = slug_norm(host);
+    if !a.is_empty() && a == b { return true; }
+    item.len() >= 4
+        && host.split_whitespace().count() >= 2
+        && host.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(item))
+}
+
+/// Remove any legacy `<Host>: `, ` by <Host>`, or trailing `(<Host>)` from a model name
+/// so the hosting provider always lives cleanly on its own line.
+pub(crate) fn strip_host_label(name: &str, providers: &[String]) -> String {
+    let mut rest = name.split_once(": ").map_or(name, |(_, r)| r).trim().to_string();
+    let hosts: Vec<&str> = providers.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    if hosts.is_empty() { return rest; }
+    for host in &hosts {
+        let by_suffix = format!(" by {host}");
+        if let Some(before) = strip_ascii_suffix_ci(&rest, &by_suffix) {
+            rest = before.trim_end().to_string();
+        }
+    }
+    for host in &hosts {
+        let exact_paren = format!(" ({host})");
+        if let Some(before) = strip_ascii_suffix_ci(&rest, &exact_paren) {
+            return before.trim_end().to_string();
+        }
+    }
+    if let Some(before_close) = rest.strip_suffix(')') {
+        if let Some((before, inner)) = before_close.rsplit_once(" (") {
+            if !inner.contains('(') && !inner.contains(')') {
+                let mut removed = false;
+                let mut remaining = Vec::new();
+                for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if hosts.iter().any(|h| host_matches_paren_item(item, h)) {
+                        removed = true;
+                    } else {
+                        remaining.push(item);
+                    }
+                }
+                if removed {
+                    return if remaining.is_empty() {
+                        before.trim_end().to_string()
+                    } else {
+                        format!("{} ({})", before.trim_end(), remaining.join(", "))
+                    };
+                }
+            }
+        }
+    }
+    rest
+}
+
+/// Compact provider line matching the web picker: `"Phala"`, `"Google, Amazon Bedrock"`,
+/// or `"Doubleword, Wafer +5"`.
+pub(crate) fn format_providers_label(providers: &[String]) -> String {
+    match providers {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a}, {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} +{}", rest.len()),
+    }
+}
+
 fn provider_str(m: &Model) -> std::borrow::Cow<'_, str> {
-    if m.provider_name.is_empty() {
+    if let Some(first) = m.providers.first() {
+        std::borrow::Cow::Borrowed(first)
+    } else if m.provider_name.is_empty() {
         std::borrow::Cow::Owned(provider_of(&m.name, &m.id))
     } else {
         std::borrow::Cow::Borrowed(&m.provider_name)
+    }
+}
+
+fn model_has_provider(m: &Model, p: &str) -> bool {
+    if m.providers.is_empty() {
+        provider_str(m).as_ref() == p
+    } else {
+        m.providers.iter().any(|h| h == p)
     }
 }
 
@@ -3066,12 +3153,22 @@ fn Models() -> Element {
         .collect();
     // Only providers with models in the category (or the search) are offered; a picked provider
     // the category doesn't have stops filtering until one that has it is picked again.
-    let mut providers: Vec<String> = shown.iter().map(|m| provider_str(m).into_owned()).collect();
+    let mut providers: Vec<String> = shown
+        .iter()
+        .flat_map(|m| {
+            if m.providers.is_empty() {
+                vec![provider_str(m).into_owned()]
+            } else {
+                m.providers.clone()
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
     providers.sort_by_key(|p| p.to_lowercase());
     providers.dedup();
     let chosen = prov.read().clone().filter(|p| providers.contains(p));
     let (usable, locked): (Vec<Model>, Vec<Model>) = shown.into_iter()
-        .filter(|m| chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p))
+        .filter(|m| chosen.as_deref().is_none_or(|p| model_has_provider(m, p)))
         .cloned()
         .partition(|m| needs(m).is_none());
     let locked: Vec<(Model, &'static str)> = locked.into_iter().map(|m| { let n = needs(&m).unwrap_or(""); (m, n) }).collect();
@@ -3081,7 +3178,7 @@ fn Models() -> Element {
     let ordering = c == "Favorites" && query.is_empty();
     let listed: Vec<(Model, Option<&'static str>, bool)> = if !ordering { vec![] } else {
         favs.iter().filter_map(|f| match models.iter().find(|m| &m.id == f) {
-            Some(m) => ((!encrypted || m.e2ee) && chosen.as_deref().is_none_or(|p| provider_str(m).as_ref() == p)).then(|| (m.clone(), needs(m), false)),
+            Some(m) => ((!encrypted || m.e2ee) && chosen.as_deref().is_none_or(|p| model_has_provider(m, p))).then(|| (m.clone(), needs(m), false)),
             None => (!PLAY && !encrypted && chosen.is_none() && !models.is_empty())
                 .then(|| (Model { id: f.clone(), name: f.clone(), ..Default::default() }, None, true)),
         }).collect()
@@ -3146,10 +3243,14 @@ fn ModelRow(m: Model, selected: bool, fav: bool, needs: Option<&'static str>, #[
                     app.overlay.set(Overlay::None);
                 } },
                 div { "{m.name}" if !gone && !m.available { " (Unavailable)" } if new_chats { span { class: "new-chats", "New chats" } } }
-                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} }
-                    if m.zdr { span { class: "badge", "ZDR" } }
-                    if m.tee { span { class: "badge", "TEE" } }
+                if !m.provider_label.is_empty() || m.zdr || m.tee {
+                    div { class: if m.provider_label.is_empty() { "provider bare" } else { "provider" },
+                        if !m.provider_label.is_empty() { "{m.provider_label}" }
+                        if m.zdr { span { class: "badge", "ZDR" } }
+                        if m.tee { span { class: "badge", "TEE" } }
+                    }
                 }
+                div { class: "price", if let Some(plan) = needs { "{lock_text(plan)} · " } if gone { "No longer offered" } else if !m.price_label.is_empty() { "{m.price_label}" } else { {per_million(&m)} } }
             }
             button { class: "bare star", style: if fav { "color: var(--g)" } else { "" },
                 onclick: { let id = m.id.clone(); move |_| {

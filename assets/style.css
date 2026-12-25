@@ -137,6 +137,8 @@ a { color: var(--g); text-decoration: none; }
 .pick { padding: 12px 16px; border-bottom: 1px solid var(--l); contain: layout style; }
 [data-sorting] > .pick { transition: transform .14s; }
 .pick.on { color: var(--g); }
+.pick .provider { font-size: 12px; color: var(--m); margin-top: 1px; }
+.pick .provider.bare .badge:first-child { margin-left: 0; }
 .pick .price { font-size: 12px; color: var(--m); }
 .pick .badge { margin-left: 6px; padding: 0 4px; border: 1px solid var(--g); border-radius: 3px; color: var(--g); font-size: 10px; }
 .pick.locked, .chip.locked { opacity: .55; }
