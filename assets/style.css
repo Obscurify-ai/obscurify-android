@@ -1,5 +1,5 @@
 /* Obscurify: OLED black, green trim, nothing else. */
-:root { --g: #00d97e; --g2: #00ff9d; --t: #e6e6e6; --m: #8a8a8a; --l: #1c1c1c; --e: #ff5454; }
+:root { --g: #00d97e; --g2: #00ff9d; --t: #e6e6e6; --m: #8a8a8a; --l: #1c1c1c; --e: #ff5454; --ub: #0a1712; --ul: #183528; --ab: #0c0c0c; --al: #1a1a1a; }
 * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
 html, body { height: 100%; background: #000; color: var(--t); color-scheme: dark; overflow: hidden;
   font: 16px/1.5 -apple-system, Roboto, system-ui, sans-serif; -webkit-font-smoothing: antialiased; touch-action: manipulation; }
@@ -48,8 +48,10 @@ a { color: var(--g); text-decoration: none; }
 /* chat */
 #msgs { flex: 1; overflow-y: auto; padding: 12px 14px 4px; overscroll-behavior: contain; }
 .msg { margin: 0 0 14px; max-width: 100%; overflow-wrap: break-word; contain: layout style; }
-.msg.user { margin-left: 15%; padding: 10px 12px; border: 1px solid var(--l); border-right: 2px solid var(--g); border-radius: 12px; white-space: pre-wrap; }
-.msg.assistant { padding: 0; }
+.msg.user { margin-left: 15%; padding: 10px 14px; background: var(--ub); border: 1px solid var(--ul); border-radius: 12px; white-space: pre-wrap; }
+.msg.assistant { padding: 12px 14px; background: var(--ab); border: 1px solid var(--al); border-radius: 12px; }
+.msg.assistant pre, .msg.assistant details.thinking { background: #000; }
+.msg.assistant > div > :last-child, .msg.assistant > :last-child { margin-bottom: 0; }
 .msg.err { border-left: 2px solid var(--e); padding-left: 12px; }
 .report { margin-top: 8px; padding: 12px; border: 1px solid var(--l); border-radius: 12px; }
 .report p { margin: 0; }

@@ -1,0 +1,1 @@
+Replace the side accent border in chat with subtle shaded bubbles for your messages and replies.
