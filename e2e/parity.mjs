@@ -19,7 +19,7 @@ ok(await page.locator('.run').count() >= 1 && !firstGuest.includes('<function'),
 ok((await page.locator('.msg.assistant').last().textContent()).replace(/,/g, '').includes('7006652'), 'a guest gets the computed answer');
 const lines = await page.evaluate(() => { const u = getComputedStyle(document.querySelector('.msg.user')), a = document.querySelector('.msg.assistant'), s = getComputedStyle(a), l = document.querySelector('#msgs').getBoundingClientRect(), r = a.getBoundingClientRect();
   return { user: u.borderRightWidth, reply: s.borderLeftWidth, userBg: u.backgroundColor, replyBg: s.backgroundColor, left: r.left - l.left, right: l.right - r.right }; });
-ok(lines.user === '1px' && lines.reply === '1px' && lines.userBg !== 'rgb(0, 0, 0)' && lines.replyBg !== 'rgb(0, 0, 0)' && lines.userBg !== lines.replyBg && Math.abs(lines.left - lines.right) < 1, 'role bubbles use distinct shades with even margins and no green side line: ' + JSON.stringify(lines));
+ok(lines.user === '1px' && lines.reply === '0px' && lines.userBg === 'rgb(15, 41, 30)' && (lines.replyBg === 'rgba(0, 0, 0, 0)' || lines.replyBg === 'rgb(0, 0, 0)') && Math.abs(lines.left - lines.right) < 1, 'stepped emerald user bubble on unboxed black reply with even margins: ' + JSON.stringify(lines));
 await page.locator('.bar .icon').last().click();
 await page.locator('#composer').fill('Use run_code with Python: result = await tools.web_search("current year") and print it. Then say DONE.');
 await page.locator('.send').click();
