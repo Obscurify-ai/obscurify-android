@@ -869,12 +869,15 @@ struct Settings {
     /// App UI language: "" / "auto" (follow system language) or a code in `i18n::LANGUAGES`.
     #[serde(default)]
     language: String,
+    /// App theme: "" / "dark" (default OLED black) or "light".
+    #[serde(default)]
+    theme: String,
 }
 
 fn yes() -> bool { true }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false, notify_ready: true, language: String::new() } }
+    fn default() -> Self { Settings { model: FREE_MODEL.into(), favorites: vec![], tools: true, code: true, encrypted: false, notify_ready: true, language: String::new(), theme: String::new() } }
 }
 
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1390,6 +1393,16 @@ fn Root() -> Element {
     use_hook(move || {
         if tor::wanted() { chat::watch_tor(app) }
         if IOS { let _ = web_upgrade_allowed(); }
+    });
+    use_effect(move || {
+        let light = app.settings.read().theme == "light";
+        if light {
+            js("document.documentElement.dataset.theme = 'light'; window.android && android.setTheme && android.setTheme(true);");
+        } else {
+            js("delete document.documentElement.dataset.theme; window.android && android.setTheme && android.setTheme(false);");
+        }
+        #[cfg(target_os = "ios")]
+        ios::set_theme(light);
     });
     use_future(move || async move {
         let mut app = app;
@@ -3082,8 +3095,9 @@ async fn card_form(pk: &str, cs: &str) -> bool {
         if (!window.Stripe) await new Promise((ok, no) => {{ const s = document.createElement('script'); s.src = 'https://js.stripe.com/v3/'; s.onload = ok; s.onerror = no; document.head.appendChild(s); }});
         // The place for it is drawn by now when Stripe had to load, not when it was already there.
         for (let i = 0; i < 100 && !document.getElementById('stripe'); i++) await new Promise(r => setTimeout(r, 50));
+        const isLight = document.documentElement.dataset.theme === 'light';
         window.obsStripe = Stripe({pk:?});
-        window.obsElements = obsStripe.elements({{ clientSecret: {cs:?}, appearance: {{ theme: 'night', variables: {{ colorPrimary: '#00d97e', colorBackground: '#000000', colorText: '#e6e6e6', colorDanger: '#ff5454', borderRadius: '8px' }} }} }});
+        window.obsElements = obsStripe.elements({{ clientSecret: {cs:?}, appearance: isLight ? {{ theme: 'stripe', variables: {{ colorPrimary: '#047857', colorBackground: '#ffffff', colorText: '#111827', colorDanger: '#c81e1e', borderRadius: '8px' }} }} : {{ theme: 'night', variables: {{ colorPrimary: '#00d97e', colorBackground: '#000000', colorText: '#e6e6e6', colorDanger: '#ff5454', borderRadius: '8px' }} }} }});
         obsElements.create('payment', {{ wallets: {{ googlePay: 'never', applePay: 'never' }} }}).mount('#stripe');
         return 1;"#)).join::<u8>().await.is_ok()
 }

@@ -48,6 +48,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -197,10 +198,26 @@ class MainActivity : WryActivity() {
         startActivity(intent)
     }
 
+    private fun applyTheme(light: Boolean) {
+        val bg = if (light) Color.WHITE else Color.BLACK
+        web?.setBackgroundColor(bg)
+        window.decorView.setBackgroundColor(bg)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = bg
+            window.navigationBarColor = bg
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
+    }
+
     override fun onWebViewCreate(webView: WebView) {
         web = webView
         webView.setBackgroundColor(Color.BLACK)
         webView.addJavascriptInterface(object {
+            @JavascriptInterface fun setTheme(light: Boolean) { runOnUiThread { applyTheme(light) } }
             // https links, and bitcoin:/lightning:/monero: payment URIs for a wallet app.
             @JavascriptInterface fun open(url: String) {
                 try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {}

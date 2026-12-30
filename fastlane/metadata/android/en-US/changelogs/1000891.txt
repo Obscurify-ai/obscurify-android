@@ -1,0 +1,1 @@
+Added a Light / Dark theme toggle in the sidebar.

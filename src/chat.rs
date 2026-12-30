@@ -2724,6 +2724,7 @@ fn Drawer() -> Element {
     let current = app.conv.read().id.clone();
     let temp = app.conv.read().temp;
     let encrypted = app.settings.read().encrypted && api::has_session();
+    let light = app.settings.read().theme == "light";
     let _rev = *app.find_rev.read();
     let q = app.find.read().clone();
     let recent = *app.find_recent.read();
@@ -2922,6 +2923,29 @@ fn Drawer() -> Element {
                     crate::UsageBars {}
                 } else {
                     button { class: "account", "data-nav": "account", span { {t("Account")} } }
+                }
+                div { class: "theme-row", role: "group", aria_label: t("Theme"),
+                    span { class: "muted", {t("Theme")} }
+                    div { class: "seg theme-seg",
+                        button { id: "theme-dark", class: if !light { "on" } else { "" }, aria_pressed: "{!light}",
+                            onclick: move |_| {
+                                if app.settings.peek().theme != "dark" {
+                                    app.settings.write().theme = "dark".into();
+                                    app.save_settings();
+                                }
+                            },
+                            {t("Dark")}
+                        }
+                        button { id: "theme-light", class: if light { "on" } else { "" }, aria_pressed: "{light}",
+                            onclick: move |_| {
+                                if app.settings.peek().theme != "light" {
+                                    app.settings.write().theme = "light".into();
+                                    app.save_settings();
+                                }
+                            },
+                            {t("Light")}
+                        }
+                    }
                 }
                 // GitHub, X and Reddit above More info; API docs on the bottom line to save a row.
                 // Not in the Play build: those pages sell plans and list uncensored models,

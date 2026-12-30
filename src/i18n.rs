@@ -161,6 +161,9 @@ fn tr_zh(en: &str) -> Option<&'static str> {
     Some(match en {
         // Language selector
         "Language" => "语言",
+        "Theme" => "主题",
+        "Dark" => "深色",
+        "Light" => "浅色",
         "Auto (System)" => "自动（跟随系统）",
         // Navigation & headers
         "Account" => "账户",
@@ -369,6 +372,9 @@ fn tr_zh(en: &str) -> Option<&'static str> {
 fn tr_es(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "Idioma",
+        "Theme" => "Tema",
+        "Dark" => "Oscuro",
+        "Light" => "Claro",
         "Auto (System)" => "Automático (Sistema)",
         "Account" => "Cuenta",
         "Back to chat" => "Volver al chat",
@@ -544,6 +550,9 @@ fn tr_es(en: &str) -> Option<&'static str> {
 fn tr_fr(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "Langue",
+        "Theme" => "Thème",
+        "Dark" => "Sombre",
+        "Light" => "Clair",
         "Auto (System)" => "Auto (Système)",
         "Account" => "Compte",
         "Back to chat" => "Retour au chat",
@@ -711,6 +720,9 @@ fn tr_fr(en: &str) -> Option<&'static str> {
 fn tr_de(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "Sprache",
+        "Theme" => "Design",
+        "Dark" => "Dunkel",
+        "Light" => "Hell",
         "Auto (System)" => "Automatisch (System)",
         "Account" => "Konto",
         "Back to chat" => "Zurück zum Chat",
@@ -878,6 +890,9 @@ fn tr_de(en: &str) -> Option<&'static str> {
 fn tr_pt(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "Idioma",
+        "Theme" => "Tema",
+        "Dark" => "Escuro",
+        "Light" => "Claro",
         "Auto (System)" => "Automático (Sistema)",
         "Account" => "Conta",
         "Back to chat" => "Voltar ao chat",
@@ -1045,6 +1060,9 @@ fn tr_pt(en: &str) -> Option<&'static str> {
 fn tr_it(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "Lingua",
+        "Theme" => "Tema",
+        "Dark" => "Scuro",
+        "Light" => "Chiaro",
         "Auto (System)" => "Automatico (Sistema)",
         "Account" => "Account",
         "Back to chat" => "Torna alla chat",
@@ -1212,6 +1230,9 @@ fn tr_it(en: &str) -> Option<&'static str> {
 fn tr_ja(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "言語",
+        "Theme" => "テーマ",
+        "Dark" => "ダーク",
+        "Light" => "ライト",
         "Auto (System)" => "自動（システム）",
         "Account" => "アカウント",
         "Back to chat" => "チャットに戻る",
@@ -1379,6 +1400,9 @@ fn tr_ja(en: &str) -> Option<&'static str> {
 fn tr_ko(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "언어",
+        "Theme" => "테마",
+        "Dark" => "다크",
+        "Light" => "라이트",
         "Auto (System)" => "자동 (시스템)",
         "Account" => "계정",
         "Back to chat" => "채팅으로 돌아가기",
@@ -1546,6 +1570,9 @@ fn tr_ko(en: &str) -> Option<&'static str> {
 fn tr_ru(en: &str) -> Option<&'static str> {
     Some(match en {
         "Language" => "Язык",
+        "Theme" => "Тема",
+        "Dark" => "Тёмная",
+        "Light" => "Светлая",
         "Auto (System)" => "Авто (Система)",
         "Account" => "Аккаунт",
         "Back to chat" => "Назад к чату",
@@ -1732,7 +1759,7 @@ mod tests {
 
     #[test]
     fn every_language_translates_core_strings() {
-        let core = ["Language", "Auto (System)", "Account", "Chats", "Model", "Message", "Search models", "Sign In"];
+        let core = ["Language", "Theme", "Dark", "Light", "Auto (System)", "Account", "Chats", "Model", "Message", "Search models", "Sign In"];
         for &(code, _) in LANGUAGES {
             let lang = Lang::from_tag(code);
             for key in core {

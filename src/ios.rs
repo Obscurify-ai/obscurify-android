@@ -496,6 +496,26 @@ fn window(mtm: MainThreadMarker) -> Option<Retained<UIWindow>> {
     app.keyWindow().or_else(|| app.windows().firstObject())
 }
 
+/// Matches the iOS window appearance (status bar text, safe-area backdrop) to the app theme.
+pub fn set_theme(light: bool) {
+    on_main(move |mtm| {
+        if let Some(w) = window(mtm) {
+            // UIUserInterfaceStyle: 1 = Light, 2 = Dark
+            let style: isize = if light { 1 } else { 2 };
+            let _: () = unsafe { msg_send![&*w, setOverrideUserInterfaceStyle: style] };
+            let bg = if light { UIColor::whiteColor() } else { UIColor::blackColor() };
+            w.setBackgroundColor(Some(&bg));
+            let vc: Option<Retained<AnyObject>> = unsafe { msg_send![&*w, rootViewController] };
+            if let Some(vc) = vc {
+                let v: Option<Retained<UIView>> = unsafe { msg_send![&*vc, view] };
+                if let Some(v) = v {
+                    v.setBackgroundColor(Some(&bg));
+                }
+            }
+        }
+    });
+}
+
 /// A WKWebView with no bridges (the runner gets the one handler), nothing kept, and the guard as its
 /// navigation delegate, loading `page` from `allowed`.
 fn locked_web_view(mtm: MainThreadMarker, guard: &Guard, frame: CGRect, handler: bool, page: &str) -> Retained<UIView> {

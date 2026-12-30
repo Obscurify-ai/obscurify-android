@@ -67,6 +67,13 @@ async function guest() {
   await click('button.guest');
   await until(() => $('#composer'), 15000, 'the chat');
   await click('.bar .icon');
+  ok(document.documentElement.dataset.theme !== 'light' && $('#theme-dark')?.getAttribute('aria-pressed') === 'true', 'Drawer: starts in dark mode');
+  await click('#theme-light');
+  await until(() => document.documentElement.dataset.theme === 'light', 5000, 'light mode applied');
+  ok(getComputedStyle(document.body).backgroundColor === 'rgb(255, 255, 255)', 'Drawer: Light mode switches page to white');
+  await click('#theme-dark');
+  await until(() => document.documentElement.dataset.theme !== 'light', 5000, 'dark mode restored');
+  ok(getComputedStyle(document.body).backgroundColor === 'rgb(0, 0, 0)', 'Drawer: Dark mode restores OLED black');
   await click('.drawer .foot .account', 'Account');
   ok(!!byText('h2', 'Notifications') && !!byText('label', 'Answer ready in background')?.querySelector('input:checked'),
     'Account: guests can control background answer alerts');

@@ -318,4 +318,83 @@ details.thinking > :not(summary) { margin: 8px 12px; }
 .callout a { color: var(--g); }
 .balance-split { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 10px 0 0; color: var(--m); font-size: 14px; }
 .balance-split dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Drawer theme toggle */
+.theme-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.theme-seg { flex: none; }
+.theme-seg button { padding: 6px 14px; font-size: 13px; }
+
+/* Light mode */
+html[data-theme="light"] {
+  --g: #047857;
+  --g2: #065f46;
+  --t: #111827;
+  --m: #525e66;
+  --l: #d8e0dc;
+  --e: #c81e1e;
+  --ub: #e6f5ee;
+  --ul: #9dd5bc;
+  --ut: #0c291e;
+  --cb: #fdf3eb;
+  --cl: #ecc9ad;
+  --ct: #9a3f0c;
+}
+html[data-theme="light"], html[data-theme="light"] body { background: #ffffff; color: var(--t); color-scheme: light; }
+html[data-theme="light"] button,
+html[data-theme="light"] input,
+html[data-theme="light"] textarea,
+html[data-theme="light"] select { background: #ffffff; }
+html[data-theme="light"] button.go:active { background: var(--g); color: #ffffff; }
+html[data-theme="light"] button.bare,
+html[data-theme="light"] .icon,
+html[data-theme="light"] .composer textarea,
+html[data-theme="light"] .plus,
+html[data-theme="light"] .plus-menu .item { background: transparent; }
+html[data-theme="light"] .drawer { background: #f4f6f5; }
+html[data-theme="light"] .sheet,
+html[data-theme="light"] .toast,
+html[data-theme="light"] .follow,
+html[data-theme="light"] .tee-chip,
+html[data-theme="light"] .plus-menu,
+html[data-theme="light"] .quick .q,
+html[data-theme="light"] .composer .send.stop { background: #ffffff; }
+html[data-theme="light"] .veil { background: rgba(15, 23, 42, .35); }
+html[data-theme="light"] .composer .send,
+html[data-theme="light"] .seg button.on { background: var(--g); color: #ffffff; }
+html[data-theme="light"] .composer .send.idle { background: #eef2f0; color: var(--m); }
+html[data-theme="light"] .composer .send.stop { background: #ffffff; border-color: var(--g); color: var(--g); }
+html[data-theme="light"] .plus-menu { box-shadow: 0 12px 30px rgba(15, 23, 42, .14); }
+html[data-theme="light"] .plus-menu .switch { background: #cbd5d0; }
+html[data-theme="light"] .plus-menu .switch::after,
+html[data-theme="light"] .plus-menu .on .switch::after { background: #ffffff; }
+html[data-theme="light"] .quick .q.on { background: #e6f5ee; }
+html[data-theme="light"] .quick .q.fail,
+html[data-theme="light"] .quick .q.danger:active { border-color: #fca5a5; background: #fef2f2; }
+html[data-theme="light"] .msg pre { background: #f6f8fa; }
+html[data-theme="light"] .msg.flash { background: rgba(4, 120, 87, .1); }
+html[data-theme="light"] [data-sorting] > .pick[data-dragging] { background: #e6f5ee; box-shadow: 0 4px 16px rgba(15, 23, 42, .16); }
+html[data-theme="light"] .run { border-color: var(--l); border-left-color: #94a3b8; background: #ffffff; }
+html[data-theme="light"] .run.ok { border-left-color: var(--g); }
+html[data-theme="light"] .run.err { border-left-color: var(--e); }
+html[data-theme="light"] .run-head { background: #f4f6f5; }
+html[data-theme="light"] .run-cost,
+html[data-theme="light"] .tool-call .tool-cost { color: #b45309; }
+html[data-theme="light"] .run-code pre,
+html[data-theme="light"] .run-out,
+html[data-theme="light"] .tool-call .tool-body pre { background: #f6f8fa; color: var(--t); border-color: var(--l); }
+html[data-theme="light"] .run-err { color: var(--e); }
+html[data-theme="light"] .run-tools,
+html[data-theme="light"] .tool-call { color: var(--m); border-color: var(--l); }
+html[data-theme="light"] .media-save { background: #f4f6f5; color: var(--g); border-color: var(--l); }
+html[data-theme="light"] .waiting,
+html[data-theme="light"] .waiting.low-balance a { color: #92400e; background: #fef3c7; }
+html[data-theme="light"] .warn { border-color: #f59e0b; background: #fef3c7; color: #78350f; }
+html[data-theme="light"] .warn strong { color: #451a03; }
+html[data-theme="light"] .confirm { color: #92400e; }
+html[data-theme="light"] .words { color: var(--t); background: #f4f6f5; }
+html[data-theme="light"] .words em { color: var(--m); }
+html[data-theme="light"] .field-label { color: var(--t); }
+html[data-theme="light"] .api-key { border-top-color: var(--l); }
+html[data-theme="light"] .callout { background: #e6f5ee; }
+html[data-theme="light"] .callout p { color: var(--t); }
 .balance-how { display: inline-block; margin-top: 8px; font-size: 14px; }
