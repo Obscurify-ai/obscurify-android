@@ -16,7 +16,9 @@
 //! costs one cache miss, and then it's append-only again. Old tool results are never trimmed.
 
 use crate::chat::{self, Msg};
-use crate::{App, api, bg, js, sleep};
+use crate::{App, api, bg, sleep};
+#[cfg(not(target_os = "ios"))]
+use crate::js;
 use dioxus::prelude::*;
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use futures_util::{StreamExt, future::{self, Either}};
