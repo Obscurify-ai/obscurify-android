@@ -415,6 +415,11 @@ fn msg_from_web(v: &Value) -> Msg {
         let images: Vec<Value> = parts.iter().filter_map(|p| p["image_url"]["url"].as_str().map(|u| Value::String(u.into()))).collect();
         out.insert("images".into(), Value::Array(images));
         out.insert(format!("{STASH}content"), src["content"].clone());
+    } else if let Some(Value::Array(imgs)) = src.get("images") {
+        let images: Vec<Value> = imgs.iter().filter_map(|u| u.as_str().map(|s| Value::String(s.into()))).collect();
+        if !images.is_empty() {
+            out.insert("images".into(), Value::Array(images));
+        }
     }
     for (key, val) in src {
         if key == "content" || key == "images" {

@@ -1127,7 +1127,7 @@ pub fn turn_following(mut app: App, chat_id: Option<String>, model: Option<Strin
                 }
                 if s.tool_calls.is_empty() {
                     msg.details = s.details;
-                    if s.refused && msg.content.trim().is_empty() { msg.content = chat::DECLINED.into() }
+                    if s.refused && msg.content.trim().is_empty() && msg.images.is_empty() { msg.content = chat::DECLINED.into() }
                     break vec![];
                 }
                 let mut turn_msg = json!({"role": "assistant", "content": if msg.content.is_empty() { Value::Null } else { json!(msg.content) }, "tool_calls": s.tool_calls});
@@ -1197,18 +1197,18 @@ pub fn turn_following(mut app: App, chat_id: Option<String>, model: Option<Strin
             return;
         }
         if let Some(e) = failure {
-            if msg.content.is_empty() && msg.runs.is_empty() && trace.is_empty() {
+            if msg.content.is_empty() && msg.runs.is_empty() && msg.images.is_empty() && trace.is_empty() {
                 msg.error = true;
                 msg.content = e;
             } else {
                 msg.interrupted = e;
             }
-        } else if msg.content.is_empty() && msg.runs.is_empty() && !stop() {
+        } else if msg.content.is_empty() && msg.runs.is_empty() && msg.images.is_empty() && !stop() {
             msg.error = true;
             msg.content = "No answer came back. Try again or pick another model.".into();
         }
         msg.trace = trace;
-        if !msg.content.is_empty() || !msg.runs.is_empty() || !msg.interrupted.is_empty() {
+        if !msg.content.is_empty() || !msg.runs.is_empty() || !msg.images.is_empty() || !msg.interrupted.is_empty() {
             if let Some(updated) = chat::mutate_conv(app, &chat_id, |c| {
                 c.messages.push(msg);
             }) {

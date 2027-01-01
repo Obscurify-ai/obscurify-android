@@ -1249,7 +1249,9 @@ pub(crate) fn wire(msgs: &[Msg], model: &str, tools: bool) -> Vec<Value> {
             if !o.is_empty() { text.push_str(&format!("Output:\n```\n{}\n```\n", o.chars().take(2000).collect::<String>())) }
         }
         text.push_str(&answer);
-        let mut v = json!({"role": "assistant", "content": text.trim()});
+        let content = text.trim();
+        let content = if content.is_empty() && !m.images.is_empty() { "[Generated image]" } else { content };
+        let mut v = json!({"role": "assistant", "content": content});
         if m.model == model && !m.details.is_empty() && m.runs.is_empty() {
             v["reasoning_details"] = json!(m.details);
         }
@@ -1387,6 +1389,7 @@ pub(crate) async fn stream_noting(chat_id: &str, body: &Value, msg: &mut Msg, st
             }
             if let Some(s) = reasoning(d) { merge(&mut msg.reasoning, s); got_any = true }
             if d["reasoning_details"].is_array() { merge_details(&mut details, &d["reasoning_details"]) }
+            if merge_delta_images(&mut msg.images, d) { got_any = true }
             for tc in d["tool_calls"].as_array().into_iter().flatten() {
                 got_any = true;
                 let i = tc["index"].as_u64().map(|i| i as usize).unwrap_or(calls.len());
@@ -1436,6 +1439,36 @@ pub(crate) async fn stream_noting(chat_id: &str, body: &Value, msg: &mut Msg, st
 
 /// Reasoning text in a delta: `reasoning`, or `reasoning_content` as TEE gateways send it.
 pub(crate) fn reasoning(d: &Value) -> Option<&str> { d["reasoning"].as_str().or(d["reasoning_content"].as_str()) }
+
+/// Safe base64 image data URLs only (no SVG/JS, no external tracker URLs).
+fn is_safe_image_data_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Append unseen safe image data URLs from `delta.images` into `out`.
+fn merge_delta_images(out: &mut Vec<String>, d: &Value) -> bool {
+    let Some(items) = d["images"].as_array() else { return false };
+    let mut added = false;
+    for item in items {
+        let url = item["image_url"].as_str().or_else(|| item["image_url"]["url"].as_str());
+        if let Some(u) = url.filter(|u| is_safe_image_data_url(u))
+            && !out.iter().any(|seen| seen == u)
+        {
+            out.push(u.to_string());
+            added = true;
+        }
+    }
+    added
+}
 
 /// A finished encrypted reply to check: its receipt, route, bytes, and what checking needs.
 pub(crate) type Checked = (String, Option<String>, Vec<u8>, api::Sealed);
@@ -1573,6 +1606,7 @@ fn run_for(mut app: App, chat_id: String, model: String, follow: Option<String>)
                             if let Some(s) = d["content"].as_str() { merge(&mut msg.content, s) }
                             if let Some(s) = reasoning(d) { merge(&mut msg.reasoning, s) }
                             if d["reasoning_details"].is_array() { merge_details(&mut msg.details, &d["reasoning_details"]) }
+                            merge_delta_images(&mut msg.images, d);
                             let ws = &d["web_search"];
                             if let Some(q) = ws["query"].as_str() {
                                 let s = Search { query: q.into(), status: ws["status"].as_str().unwrap_or("").into(), results: ws["results"].as_str().or(ws["error"].as_str()).unwrap_or("").into() };
@@ -1584,10 +1618,10 @@ fn run_for(mut app: App, chat_id: String, model: String, follow: Option<String>)
                             update_live(app, &chat_id, msg.clone());
                         }
                     }
-                    if refused && !msg.error && msg.content.trim().is_empty() { msg.content = DECLINED.into() }
+                    if refused && !msg.error && msg.content.trim().is_empty() && msg.images.is_empty() { msg.content = DECLINED.into() }
                     if !refused || msg.error { msg.suggest = None }
                     if at_length && resp.rest && !msg.error { balance_ended(&chat_id, &mut msg) }
-                    if !overflow && msg.content.is_empty() && msg.reasoning.is_empty() && !stop() {
+                    if !overflow && msg.content.is_empty() && msg.reasoning.is_empty() && msg.images.is_empty() && !stop() {
                         msg.error = true;
                         msg.content = "No answer came back. Try again or pick another model.".into();
                     }
@@ -1610,7 +1644,7 @@ fn run_for(mut app: App, chat_id: String, model: String, follow: Option<String>)
         if !still_active {
             return;
         }
-        if !msg.content.is_empty() || !msg.reasoning.is_empty() {
+        if !msg.content.is_empty() || !msg.reasoning.is_empty() || !msg.images.is_empty() {
             if let Some(updated) = mutate_conv(app, &chat_id, |c| {
                 c.messages.push(msg);
             }) {
@@ -2414,6 +2448,11 @@ fn MsgView(i: usize, m: Msg, last: bool, #[props(default)] live: bool) -> Elemen
             if m.error { p { "{m.content}" } }
             else if *raw.read() { pre { class: "raw", "{m.content}" } }
             else { div { class: if live { "live" } else { "" }, dangerous_inner_html: "{html}" } }
+            for (ii, src) in m.images.iter().enumerate() {
+                if is_safe_image_data_url(src) {
+                    img { key: "aimg-{ii}", class: "run-img out", src: "{src}", alt: "Generated image" }
+                }
+            }
             if live { CipherTail {} }
             if !live {
                 for (pi, page) in crate::code::html_blocks(answer, &m.runs.iter().flat_map(|r| r.pages.iter().map(|p| p.html.as_str())).collect::<Vec<_>>()).into_iter().enumerate() {
@@ -3330,4 +3369,37 @@ fn refilling_text(at: u64) -> String {
     let minutes = at.saturating_sub(now).div_ceil(60).max(1);
     let when = if minutes == 1 { "a minute".to_string() } else { format!("{minutes} minutes") };
     format!("Your private wallet is refilling. Your message will be sent in about {when}.")
+}
+
+#[cfg(test)]
+mod image_output_tests {
+    use super::*;
+
+    #[test]
+    fn merge_delta_images_keeps_only_safe_unique_data_urls() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==";
+        let delta = json!({
+            "images": [
+                { "type": "image_url", "image_url": { "url": png } },
+                { "type": "image_url", "image_url": { "url": png } },
+                { "type": "image_url", "image_url": { "url": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" } },
+                { "type": "image_url", "image_url": { "url": "https://evil.example/track.png" } }
+            ]
+        });
+        let mut out = Vec::new();
+        assert!(merge_delta_images(&mut out, &delta));
+        assert_eq!(out, vec![png.to_string()]);
+        assert!(!merge_delta_images(&mut out, &delta));
+    }
+
+    #[test]
+    fn wire_replaces_empty_image_only_assistant_turn_with_placeholder() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==";
+        let msgs = vec![
+            Msg { role: "user".into(), content: "draw a square".into(), ..Default::default() },
+            Msg { role: "assistant".into(), content: String::new(), images: vec![png.into()], ..Default::default() },
+        ];
+        let api = wire(&msgs, "google/gemini-2.5-flash-image", false);
+        assert_eq!(api[1]["content"], json!("[Generated image]"));
+    }
 }
